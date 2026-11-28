@@ -303,6 +303,10 @@ func down() error {
 // DeviceKit runner, for `iph up` and `iph keep` alike. A fixed DerivedData per
 // device (ddName under devDir), emptied first: without one every launch left a
 // new ~750 MB folder in ~/Library/Developer/Xcode/DerivedData (2026-10-09).
+// The runner's test never passes: it serves until its session ends, which xcodebuild
+// records as a failure. With diagnostics on, every such end ran `devicectl diagnose`:
+// a ~280 MB sysdiagnose on the phone and a full one on the Mac, minutes of load that
+// stalled the phone's network (iPhone 13, 2026-11-29 05:51, 07:00, 07:07).
 func runnerCmd(ddName string) (*exec.Cmd, error) {
 	xctestrun, err := filepath.Glob(filepath.Join(products, "*.xctestrun"))
 	if err != nil || len(xctestrun) == 0 {
@@ -311,7 +315,8 @@ func runnerCmd(ddName string) (*exec.Cmd, error) {
 	dd := filepath.Join(devDir, ddName)
 	_ = os.RemoveAll(dd)
 	cmd := exec.Command("xcodebuild", "test-without-building", "-xctestrun", xctestrun[0],
-		"-destination", "platform=iOS,id="+runnerDest(), "-derivedDataPath", dd)
+		"-destination", "platform=iOS,id="+runnerDest(), "-derivedDataPath", dd,
+		"-collect-test-diagnostics", "never")
 	cmd.Env = append(os.Environ(), "TEST_RUNNER_DEVICEKIT_LISTEN_HOST=0.0.0.0", "TEST_RUNNER_DEVICEKIT_LISTEN_PORT="+port)
 	return cmd, nil
 }

@@ -80,3 +80,19 @@ func TestStateNotInInstallDir(t *testing.T) {
 		t.Fatalf("ocrBinary = %q, %v; want the state-dir helper %q", bin, err, cached)
 	}
 }
+
+func TestRunnerNeverCollectsDiagnostics(t *testing.T) {
+	old, oldDir := products, devDir
+	products, devDir = t.TempDir(), t.TempDir()
+	defer func() { products, devDir = old, oldDir }()
+	if err := os.WriteFile(filepath.Join(products, "x.xctestrun"), nil, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	cmd, err := runnerCmd("run-dd")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(strings.Join(cmd.Args, " "), "-collect-test-diagnostics never") {
+		t.Fatalf("runner args %v: an ended session would sysdiagnose the phone and the Mac", cmd.Args)
+	}
+}
