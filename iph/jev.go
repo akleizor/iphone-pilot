@@ -17,6 +17,7 @@ import (
 	"fmt"
 	"math"
 	"net/http"
+	"net/url"
 	"os"
 	"strconv"
 	"strings"
@@ -27,13 +28,13 @@ import (
 	"github.com/mobile-next/mobilecli/types"
 )
 
-// jevURL is TYPESAFE_URL when set (a server speaking the same API, such as a local decider), else the cloud: the
-// cloud answered 402 once its credit ran out while the agent's sessions already named a local one (2026-11-25).
+// jevURL is TYPESAFE_URL when set, else the local decider (decision-model's pplx-flash on loopback: no key, no
+// credit, a 4096-token context). The cloud is opt-in: TYPESAFE_URL=https://api.typesafe.ai/v1/systemone.
 var jevURL = func() string {
 	if u := os.Getenv("TYPESAFE_URL"); u != "" {
 		return u
 	}
-	return "https://api.typesafe.ai/v1/systemone"
+	return "http://127.0.0.1:8099/v1/systemone"
 }()
 
 var jevHTTP = &http.Client{Timeout: 20 * time.Second}
@@ -222,11 +223,18 @@ func validChoice(a jevAnswer, ids map[string]bool) error {
 	return nil
 }
 
+// A loopback decider takes no credential: the local decision endpoint answers without one. The cloud needs a key.
 func jevKey() (string, error) {
 	if k := os.Getenv("TYPESAFE_API_KEY"); k != "" {
 		return k, nil
 	}
-	return "", fmt.Errorf("no Jev key: set TYPESAFE_API_KEY (https://typesafe.ai)")
+	if u, err := url.Parse(jevURL); err == nil {
+		switch u.Hostname() {
+		case "127.0.0.1", "localhost", "::1", "[::1]":
+			return "", nil
+		}
+	}
+	return "", fmt.Errorf("no Jev key: set TYPESAFE_API_KEY (https://typesafe.ai), or TYPESAFE_URL at the local decider")
 }
 
 func jevAsk(key string, body map[string]any) (map[string]jevAnswer, error) {
@@ -235,8 +243,10 @@ func jevAsk(key string, body map[string]any) (map[string]jevAnswer, error) {
 	var err error
 	for attempt := 0; attempt < 3; attempt++ {
 		req, _ := http.NewRequest("POST", jevURL, bytes.NewReader(buf))
-		req.Header.Set("Authorization", "Bearer "+key)
 		req.Header.Set("Content-Type", "application/json")
+		if key != "" {
+			req.Header.Set("Authorization", "Bearer "+key)
+		}
 		resp, err = jevHTTP.Do(req)
 		if err == nil && (resp.StatusCode == 429 || resp.StatusCode == 503 || resp.StatusCode == 529) && attempt < 2 {
 			resp.Body.Close()
@@ -397,10 +407,12 @@ func doGoal(c *devicekit.DeviceKitClient, args []string) error {
 	// lookup overlaps the deep link, the stream connect and the first read.
 	getKey := sync.OnceValues(jevKey)
 	go getKey()
-	// Open the TLS connection to Jev now, so step 1 does not pay the handshake.
+	// Open the connection to Jev now, so step 1 does not pay the handshake.
 	go func() {
-		if r, err := jevHTTP.Head("https://api.typesafe.ai/"); err == nil {
-			r.Body.Close()
+		if u, err := url.Parse(jevURL); err == nil {
+			if r, err := jevHTTP.Head(u.Scheme + "://" + u.Host + "/"); err == nil {
+				r.Body.Close()
+			}
 		}
 	}()
 	// A goal that names a Settings page opens it by deep link (~0.4 s);

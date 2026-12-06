@@ -96,7 +96,8 @@ PW=$(your-password-tool get <item>) $I flow "Sign in to the server" --secret pas
 - **Always pass `--until "TEXT"`**: the text the finished screen shows ("Push on"). The flow ends the moment it appears, with no model call, and a DONE without it is a failure, not a success. With an app in front, "Settings" in the goal means that app's settings; say "iOS Settings" for the system app.
 - DONE is Jev's claim; verify with one `dump`/`wait`. `-v` prints what it saw;
   `--dry-run` decides one step (a Settings deep link still opens); `--tree` forces
-  the accessibility tree. Key: `$TYPESAFE_API_KEY` (typesafe.ai).
+  the accessibility tree. Decisions go to the local decider on loopback by default (no key);
+  `TYPESAFE_URL` names another endpoint, and the cloud needs `$TYPESAFE_API_KEY`.
 
 Stage costs and measured runs: `references/performance.md`.
 
