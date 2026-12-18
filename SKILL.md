@@ -49,7 +49,7 @@ See `references/connection.md` for pairing and the explicit remote commands.
 | `setup` | Config, runner build and start in one call; skips what is done |
 | `up` / `status` / `down` / `device` | Start agent · address, screen size (points@scale), foreground app · stop agent · resolved UUID (`device --reachable` also proves CoreDevice can reach it) |
 | `dump [--json]` | Visible UI tree: `@e7 [Button] "Add" #id (checked)`; shows switch state, slider values, typed field text |
-| `ocr` | The screen's text, one line each with its centre `@x,y`, read from a screenshot (~1 s). For text `dump` cannot see (an Apple Account code, a React Native sheet's "Log in"): tap it with `iph tap x,y` |
+| `ocr` | The screen's text, one line each with its centre `@x,y`, read from a screenshot (~1 s). If `dump` misses an ordinary control such as a sheet's "Log in" button, tap its coordinates with `iph tap x,y`. |
 | `scrollto <label>` | Slow-scroll (no momentum) until the element is on screen and uncovered; prints its ref. Searches down, then up |
 | `wait <label> [s]` / `wait --gone <label> [s]` | Poll until it appears / disappears (default 10 s) |
 | `tap <t>` · `doubletap <t>` · `longpress <t> [ms]` | Touches (long press default 1000 ms — context menus) |
@@ -146,7 +146,8 @@ same run with no model, and saves it for the same goal.
 - **Tree to act, screenshot to verify.** The tree omits pixels (images, badges, progress). Screenshot when a result contradicts expectations, before reporting.
 - **Screenshots: few and small**: every image an agent reads stays in its context. `dump` for navigation, text and state; `ocr` for text the tree hides; a screenshot only for visual sign-off, `--full` only for pixel detail.
 - **Coordinates** are logical points (`iph status`), never screenshot pixels.
-- **System alerts and paywalls** are ordinary elements: tap the dismiss option (`Cancel`, `Not Now`), never a purchase or `Continue` you weren't asked for. Some keep their text out of the tree (Apple Account codes): read it with `iph ocr`.
+- **System alerts and paywalls** are ordinary elements: tap the dismiss option (`Cancel`, `Not Now`), never a purchase or `Continue` you weren't asked for.
+- **Verification codes:** Use only the matching 1Password item on the Mac. If the item cannot supply the code, report the blocked challenge and stop.
 - **Leave apps as found.** Restore anything you changed while testing (values, brightness, toggles, orientation).
 - **Quiet output.** Print what you did and the result, not whole dumps.
 
