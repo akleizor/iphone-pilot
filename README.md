@@ -36,9 +36,14 @@ done: 1 action(s) in 6.6s (verify the outcome independently)
 - **Replays without a model**: a finished `flow` prints the same run as one
   `iph batch` command.
 - **Fills forms** in one call (`fill`), proving each field took its value.
-- **Runs flows** (`flow "GOAL"`): each step reads the screen and asks
-  [TypeSafe Jev](https://typesafe.ai) to choose the next element (0.3–1.6 s). It
-  only chooses among what is on screen and stops on anything risky.
+- **Runs flows** (`flow "GOAL"`): runs either the built-in multi-step
+  **Vision+AX/OCR streaming batch agent** against any LLM (Anthropic/Claude,
+  Gemini, DeepSeek, OpenAI, OpenRouter, Ollama, or any OpenAI-compatible
+  gateway via `IPH_FLOW_*` / `--provider` + `--model`, with 1–8 step SSE
+  pipelined batches, dynamic `label` targets, atomic on-device `fill`,
+  close-up `zoom`, live MJPEG drift/modal watcher, prompt caching, AX delta
+  diffs, and an asymmetric risk gate) or [TypeSafe Jev](https://typesafe.ai)
+  (0.3–1.6 s single-step choice).
 - **Runs scripts** (`batch`): many known steps in one call.
 
 A routine Settings flow takes 4–12 s end to end on a recent iPhone
@@ -50,9 +55,34 @@ A routine Settings flow takes 4–12 s end to end on a recent iPhone
 - An iPhone with Developer Mode on, trusted by this Mac and on the same Wi-Fi.
 - An Apple ID added in Xcode > Settings > Accounts. A free one works; its
   signing lasts 7 days, so the runner is rebuilt weekly.
-- For `flow` only: a decision endpoint. The default is the local decider on loopback
-  (`http://127.0.0.1:8099/v1/systemone`), which needs no key; `TYPESAFE_URL=https://api.typesafe.ai/v1/systemone`
-  uses the cloud, which needs `TYPESAFE_API_KEY`.
+- For `flow` only: **any LLM** via `IPH_FLOW_*` env vars or `--provider`/`--url` + `--model` (zero hardcoded models), or the default local Jev decider on loopback (`http://127.0.0.1:8099/v1/systemone`). Manual commands (`dump`, `tap`, `fill`, `batch`, `screenshot`, …) need no API key.
+
+## Using `iph flow` with any model
+
+`iph flow` runs as its own lightweight inner agent subprocess directly over HTTP (zero SDK dependencies, zero hardcoded model IDs). Configure `IPH_FLOW_*` env vars to pair a high-effort outer agent with a fast, low-effort inner model for iPhone execution:
+
+```bash
+# 1. Direct provider (anthropic | gemini | deepseek | openai | openrouter)
+export IPH_FLOW_PROVIDER=gemini
+export IPH_FLOW_MODEL=<your-fast-model-id>
+export GEMINI_API_KEY=<key>            # or IPH_FLOW_API_KEY
+iph flow "In Settings, open Display & Text Size" --until "Bold Text"
+
+# 2. Corporate / custom gateway (OpenAI /v1 or Anthropic /v1/messages)
+export IPH_FLOW_URL="https://gateway.example/v1"
+export IPH_FLOW_MODEL=<model-id>
+export IPH_FLOW_API_KEY=<token>
+iph flow "Turn on Airplane Mode" --until "Airplane Mode"
+
+# 3. Local Ollama (no API key required)
+iph flow --url http://127.0.0.1:11434/v1 --model <local-model> "Open About in Settings"
+
+# 4. Per-call override + local secrets (value never leaves the Mac)
+iph flow --provider anthropic --model <model-id> --effort low \
+  --secret pw=APP_PW "Sign in"
+```
+
+Run `iph flow --help` for every flag (`--effort`, `--vision`, `--engine`, `--value`, `--secret`, `--until`, `--dry-run`, `--allow-risky`). Effort defaults to `low` and auto-escalates one notch when recovering from a repair, stuck screen, or close-up `zoom`.
 
 ## Install
 
