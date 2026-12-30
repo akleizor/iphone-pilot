@@ -49,15 +49,24 @@ var fieldTypes = map[string]bool{"TextField": true, "SecureTextField": true, "Se
 type jevValue struct{ name, text string }
 
 type doOpts struct {
-	goal       string
-	steps      int
-	minConf    float64
-	values     []jevValue
-	dryRun     bool
-	tree       bool
-	allowRisky bool
-	verbose    bool
-	until      string // done only when this text is on screen
+	goal         string
+	steps        int
+	minConf      float64
+	values       []jevValue
+	dryRun       bool
+	tree         bool
+	allowRisky   bool
+	verbose      bool
+	until        string // done only when this text is on screen
+	provider     string // anthropic|gemini|deepseek|openai|openrouter
+	model        string
+	url          string
+	effort       string // low|medium|high|none
+	vision       string // auto|always|never
+	engine       string // agent|jev
+	strictValues bool
+	noStream     bool
+	noWatch      bool
 }
 
 func parseDo(args []string) (doOpts, error) {
@@ -72,7 +81,8 @@ func parseDo(args []string) (doOpts, error) {
 			return args[i], nil
 		}
 		switch a {
-		case "--steps", "--min-conf", "--value", "--secret", "--until":
+		case "--steps", "--min-conf", "--value", "--secret", "--until",
+			"--provider", "--model", "--url", "--effort", "--vision", "--engine":
 			v, err := next()
 			if err != nil {
 				return o, err
@@ -84,6 +94,33 @@ func parseDo(args []string) (doOpts, error) {
 				o.steps, err = strconv.Atoi(v)
 			case "--min-conf":
 				o.minConf, err = strconv.ParseFloat(v, 64)
+			case "--provider":
+				o.provider = v
+			case "--model":
+				o.model = v
+			case "--url":
+				o.url = v
+			case "--effort":
+				switch strings.ToLower(v) {
+				case "low", "medium", "high", "none":
+					o.effort = strings.ToLower(v)
+				default:
+					err = fmt.Errorf("want low|medium|high|none, got %q", v)
+				}
+			case "--vision":
+				switch strings.ToLower(v) {
+				case "auto", "always", "never":
+					o.vision = strings.ToLower(v)
+				default:
+					err = fmt.Errorf("want auto|always|never, got %q", v)
+				}
+			case "--engine":
+				switch strings.ToLower(v) {
+				case "agent", "jev":
+					o.engine = strings.ToLower(v)
+				default:
+					err = fmt.Errorf("want agent|jev, got %q", v)
+				}
 			case "--value", "--secret":
 				name, rest, ok := strings.Cut(v, "=")
 				if !ok || name == "" {
@@ -108,7 +145,16 @@ func parseDo(args []string) (doOpts, error) {
 			o.verbose = true
 		case "--allow-risky":
 			o.allowRisky = true
+		case "--strict-values":
+			o.strictValues = true
+		case "--no-stream":
+			o.noStream = true
+		case "--no-watch":
+			o.noWatch = true
 		default:
+			if strings.HasPrefix(a, "-") {
+				return o, fmt.Errorf("unknown flag %q (run `iph flow --help`)", a)
+			}
 			if o.goal != "" {
 				return o, fmt.Errorf("one goal only; quote it (extra %q)", a)
 			}
@@ -116,7 +162,7 @@ func parseDo(args []string) (doOpts, error) {
 		}
 	}
 	if o.goal == "" {
-		return o, fmt.Errorf("usage: iph flow \"GOAL\" [--value NAME=TEXT] [--secret NAME=ENVVAR] [--until TEXT] [--steps N] [--min-conf P] [--dry-run]")
+		return o, fmt.Errorf("usage: iph flow \"GOAL\" [options]  (run `iph flow --help` for examples)")
 	}
 	return o, nil
 }
@@ -228,11 +274,8 @@ func jevKey() (string, error) {
 	if k := os.Getenv("TYPESAFE_API_KEY"); k != "" {
 		return k, nil
 	}
-	if u, err := url.Parse(jevURL); err == nil {
-		switch u.Hostname() {
-		case "127.0.0.1", "localhost", "::1", "[::1]":
-			return "", nil
-		}
+	if isLoopbackURL(jevURL) {
+		return "", nil
 	}
 	return "", fmt.Errorf("no Jev key: set TYPESAFE_API_KEY (https://typesafe.ai), or TYPESAFE_URL at the local decider")
 }
@@ -353,19 +396,10 @@ func dumpText(c *devicekit.DeviceKitClient) ([]types.ScreenElement, string, erro
 	return els, types.FormatText(els), nil
 }
 
-// risky labels end a run unless the caller opted in: Jev must not be the one
-// to buy, delete, erase or sign out.
-var riskyWords = []string{"delete", "remove", "erase", "reset", "sign out", "log out", "logout",
-	"buy", "purchase", "subscribe", "pay ", "pay\u00a0", "confirm payment", "uninstall", "factory"}
-
+// risky labels end a run unless the caller opted in: neither engine may
+// buy, delete, erase, transfer, or sign out unapproved.
 func risky(label string) bool {
-	l := strings.ToLower(label) + " "
-	for _, w := range riskyWords {
-		if strings.Contains(l, w) {
-			return true
-		}
-	}
-	return false
+	return isIrreversibleText(label)
 }
 
 // named reports the goal mentions this label (case- and punctuation-blind,
@@ -398,23 +432,60 @@ func looping(h []doneStep, n int) bool {
 	return true
 }
 
+// readScreen reads the screen once: OCR when available, the tree when asked or
+// when controls live outside OCR. Shared by both the Jev and agent flow engines.
+func readScreen(c *devicekit.DeviceKitClient, ocr *ocrProc, fr *frames, pxPerPoint float64, tree bool) ([]types.ScreenElement, string, error) {
+	if tree || ocr == nil || fr == nil {
+		return dumpText(c)
+	}
+	img, err := fr.next()
+	if err != nil {
+		return nil, "", err
+	}
+	lines, err := ocr.read(img, pxPerPoint)
+	if err != nil {
+		return nil, "", err
+	}
+	var b strings.Builder
+	for _, l := range lines {
+		b.WriteString(l.T + "\n")
+	}
+	return ocrElements(lines), b.String(), nil
+}
+
+func togglePoint(el *types.ScreenElement) (int, int) {
+	r := el.Rect
+	return r.X + r.Width - 30, r.Y + r.Height/2
+}
+
 func doGoal(c *devicekit.DeviceKitClient, args []string) error {
 	o, err := parseDo(args)
 	if err != nil {
 		return err
 	}
-	// The key lookup starts now and is awaited at the first Jev call, so a slow
-	// lookup overlaps the deep link, the stream connect and the first read.
-	getKey := sync.OnceValues(jevKey)
-	go getKey()
-	// Open the connection to Jev now, so step 1 does not pay the handshake.
-	go func() {
-		if u, err := url.Parse(jevURL); err == nil {
-			if r, err := jevHTTP.Head(u.Scheme + "://" + u.Host + "/"); err == nil {
-				r.Body.Close()
-			}
+	engine := resolveFlowEngine(o)
+	var agentProv flowProvider
+	if engine == "agent" {
+		agentProv, err = resolveFlowProvider(o)
+		if err != nil {
+			return err
 		}
-	}()
+	}
+	var getKey func() (string, error)
+	if engine == "jev" {
+		// The key lookup starts now and is awaited at the first Jev call, so a slow
+		// lookup overlaps the deep link, the stream connect and the first read.
+		getKey = sync.OnceValues(jevKey)
+		go getKey()
+		// Open the connection to Jev now, so step 1 does not pay the handshake.
+		go func() {
+			if u, err := url.Parse(jevURL); err == nil {
+				if r, err := jevHTTP.Head(u.Scheme + "://" + u.Host + "/"); err == nil {
+					r.Body.Close()
+				}
+			}
+		}()
+	}
 	// A goal that names a Settings page opens it by deep link (~0.4 s);
 	// Jev then only checks or finishes.
 	// Only for goals about Settings: the goal says so, or Settings is already
@@ -475,25 +546,30 @@ func doGoal(c *devicekit.DeviceKitClient, args []string) error {
 	}
 	// stream frames are streamScale% of the screen's pixels
 	pxPerPoint := float64(ws.Scale) * streamScale / 100
-	// perceive reads the screen: OCR when available, the tree when asked or
-	// when the last decision needs controls OCR cannot see.
+	if engine == "agent" {
+		drv := &livePhoneDriver{
+			c:          c,
+			w:          w,
+			h:          h,
+			pxPerPoint: pxPerPoint,
+			ocr:        ocr,
+			fr:         fr,
+			forceTree:  o.tree,
+		}
+		agentRes, err := runFlowAgent(agentProv, o, drv, nil)
+		if len(agentRes.LastObs.Els) > 0 {
+			remember(agentRes.LastObs.Els)
+		}
+		if err != nil {
+			return err
+		}
+		replay = append(replay, agentRes.Replay...)
+		replayable = replayable && agentRes.CanSave
+		finish()
+		return nil
+	}
 	perceive := func(tree bool) ([]types.ScreenElement, string, error) {
-		if tree || ocr == nil {
-			return dumpText(c)
-		}
-		img, err := fr.next()
-		if err != nil {
-			return nil, "", err
-		}
-		lines, err := ocr.read(img, pxPerPoint)
-		if err != nil {
-			return nil, "", err
-		}
-		var b strings.Builder
-		for _, l := range lines {
-			b.WriteString(l.T + "\n")
-		}
-		return ocrElements(lines), b.String(), nil
+		return readScreen(c, ocr, fr, pxPerPoint, tree)
 	}
 	var history []doneStep
 	start := time.Now()

@@ -148,9 +148,10 @@ form     fill "FIELD=VALUE"... [--submit LABEL]   VALUE "$ENV" reads a secret fr
          each field's focus is proven before typing (no model involved)
          --handback (fill or flow): return to the app that was in front and end
          automation the moment the work finishes. Use it on a phone someone is using.
-goal     flow "GOAL" [--value NAME=TEXT] [--secret NAME=ENVVAR] [--steps N] [--min-conf P] [--dry-run]
-         Jev (TypeSafe) picks each next tap/toggle/field from the live screen, ~0.5 s a step;
-         stops with the screen on low confidence or BLOCKED. Key: $TYPESAFE_API_KEY.
+goal     flow "GOAL" [options]   autonomous loop (Vision+AX/OCR batch agent for any LLM, or Jev; see: iph flow --help)
+         [--provider anthropic|gemini|deepseek|openai|openrouter] [--model MODEL] [--url BASE_URL]
+         [--effort low|medium|high|none] [--vision auto|always|never] [--engine agent|jev]
+         [--value NAME=TEXT] [--secret NAME=ENVVAR] [--until TEXT] [--steps N] [--dry-run] [--allow-risky]
 read     dump [--json] | ocr | app | screenshot [--full] <file> | clipboard
          wait <label> [secs]          until it appears (default 10s)
          wait --gone <label> [secs]   until it disappears
@@ -264,6 +265,21 @@ func run(cmd string, args []string) error {
 	case "-h", "--help", "help":
 		fmt.Println(usage)
 		return nil
+	case "flow":
+		if len(args) == 0 || hasHelpFlag(args) {
+			fmt.Println(flowUsage)
+			return nil
+		}
+		flowArgs, _ := takeHandback(append([]string(nil), args...))
+		o, err := parseDo(flowArgs)
+		if err != nil {
+			return err
+		}
+		if resolveFlowEngine(o) == "agent" {
+			if _, err := resolveFlowProvider(o); err != nil {
+				return err
+			}
+		}
 	}
 
 	c, err := client()
@@ -479,6 +495,15 @@ func run(cmd string, args []string) error {
 		return fmt.Errorf("unknown command %q\n\n%s", cmd, usage)
 	}
 	return nil
+}
+
+func hasHelpFlag(args []string) bool {
+	for _, a := range args {
+		if a == "-h" || a == "--help" {
+			return true
+		}
+	}
+	return false
 }
 
 // agentAddr is the address client() connected to; `iph flow` opens its frame
@@ -1169,16 +1194,7 @@ func combos(args []string) ([]devicekit.KeyCombo, error) {
 	return out, nil
 }
 
-func swipeCoords(c *devicekit.DeviceKitClient, s string) (int, int, int, int, error) {
-	var x1, y1, x2, y2 int
-	if n, _ := fmt.Sscanf(s, "%d,%d,%d,%d", &x1, &y1, &x2, &y2); n == 4 {
-		return x1, y1, x2, y2, nil
-	}
-	ws, err := c.GetWindowSize()
-	if err != nil {
-		return 0, 0, 0, 0, err
-	}
-	w, h := ws.ScreenSize.Width, ws.ScreenSize.Height
+func swipeDirCoords(s string, w, h int) (int, int, int, int, error) {
 	cx, cy := w/2, h/2
 	switch s {
 	case "up":
@@ -1191,6 +1207,18 @@ func swipeCoords(c *devicekit.DeviceKitClient, s string) (int, int, int, int, er
 		return w * 2 / 10, cy, w * 8 / 10, cy, nil
 	}
 	return 0, 0, 0, 0, fmt.Errorf("want up|down|left|right or x1,y1,x2,y2, got %q", s)
+}
+
+func swipeCoords(c *devicekit.DeviceKitClient, s string) (int, int, int, int, error) {
+	var x1, y1, x2, y2 int
+	if n, _ := fmt.Sscanf(s, "%d,%d,%d,%d", &x1, &y1, &x2, &y2); n == 4 {
+		return x1, y1, x2, y2, nil
+	}
+	ws, err := c.GetWindowSize()
+	if err != nil {
+		return 0, 0, 0, 0, err
+	}
+	return swipeDirCoords(s, ws.ScreenSize.Width, ws.ScreenSize.Height)
 }
 
 // ── helpers ─────────────────────────────────────────────────

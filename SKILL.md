@@ -76,28 +76,36 @@ See `references/connection.md` for pairing and the explicit remote commands.
 3. **`iph batch`** when you already know every step: one call, no model, ~0.5 s a
    step. Write the whole sequence yourself for an app you know; it beats asking Jev
    (~1.5 s and an occasional wrong pick per step).
-4. **`iph flow "GOAL"`** for the rest: Jev picks each step from the screen stream.
-   A finished flow is saved; the same goal next time replays it with no model and
-   falls back to Jev if the screen differs. Keep the goal text identical to reuse it.
+4. **`iph flow "GOAL"`** for multi-step, exploratory, cross-dialog, or visual UI work:
+   runs an independent inner hand-eye agent subprocess (`--effort low`, auto-escalating on
+   stuck/zoom, 1–8 step SSE pipelined batches, live MJPEG drift/modal watcher, atomic `fill`,
+   dynamic `label` targets, AX delta diffs, any LLM via `IPH_FLOW_*` / `--provider` + `--model`,
+   or local Jev by default when no LLM config is set). A finished flow is saved; the same goal
+   next time replays with no model and falls back if the screen differs.
 
-### flow: goal-driven (Jev)
+### flow: goal-driven (any LLM or Jev)
 
 ```bash
-$I flow "Turn on Dark Mode in Settings and stop when it is on"
+$I flow --help
+export IPH_FLOW_PROVIDER=gemini IPH_FLOW_MODEL=<fast-model-id> GEMINI_API_KEY=<key>
+$I flow "Turn on Dark Mode in Settings and stop when it is on" --until "Dark"
 PW=$(your-password-tool get <item>) $I flow "Sign in to the server" --secret password=PW --value url=https://host:8788
 ```
 
-- Jev only picks observed elements; text comes from `--value NAME=TEXT` /
-  `--secret NAME=ENVVAR` (only the name is sent).
-- Navigation proceeds on a plurality (op ≥ 0.3, target ≥ 0.4); toggles and typing
-  need `--min-conf` (0.6). Search fields are offered only when the goal says "search".
-- It stops on BLOCKED, a coin-flip, four actions that leave the screen unchanged, or
-  a risky target (`--allow-risky`), printing the choices it saw.
-- **Always pass `--until "TEXT"`**: the text the finished screen shows ("Push on"). The flow ends the moment it appears, with no model call, and a DONE without it is a failure, not a success. With an app in front, "Settings" in the goal means that app's settings; say "iOS Settings" for the system app.
-- DONE is Jev's claim; verify with one `dump`/`wait`. `-v` prints what it saw;
-  `--dry-run` decides one step (a Settings deep link still opens); `--tree` forces
-  the accessibility tree. Decisions go to the local decider on loopback by default (no key);
-  `TYPESAFE_URL` names another endpoint, and the cloud needs `$TYPESAFE_API_KEY`.
+- **Outer Brain vs Inner Hand-Eye:** use `IPH_FLOW_PROVIDER` / `IPH_FLOW_MODEL` / `IPH_FLOW_URL` /
+  `IPH_FLOW_API_KEY` / `IPH_FLOW_EFFORT` (or inline `--provider`/`--url`/`--model`/`--effort`) to
+  run `iph flow` on a fast low-effort model independently of the outer agent. Pass `--engine jev`
+  (or leave LLM env unset) to use the local/cloud Jev decider.
+- Text for credentials stays strictly local via `--value NAME=TEXT` / `--secret NAME=ENVVAR`
+  (only `NAME` is sent to the model; add `--strict-values` to forbid literal text).
+- Stops before executing any step flagged irreversible (buy/pay/delete/send/sign-out/reset/erase,
+  unless `--allow-risky`), on `blocked`, or on 3 unchanged rounds.
+- **Always pass `--until "TEXT"`**: the text the finished screen shows ("Push on"). The flow ends
+  the moment it appears, with no extra model call, and a `done` without it is rejected. With an
+  app in front, "Settings" in the goal means that app's settings; say "iOS Settings" for the system app.
+- Verify independently after `done` with one `dump`/`wait`. `--dry-run` prints the proposed batch
+  without acting; `--vision auto|always|never` controls screenshots; `--tree` forces the
+  accessibility tree; `--no-stream` / `--no-watch` disable SSE pipelining / live MJPEG watcher.
 
 Stage costs and measured runs: `references/performance.md`.
 
