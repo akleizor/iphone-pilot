@@ -15,6 +15,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"fmt"
+	"io"
 	"math"
 	"net/http"
 	"net/url"
@@ -435,12 +436,19 @@ func looping(h []doneStep, n int) bool {
 // readScreen reads the screen once: OCR when available, the tree when asked or
 // when controls live outside OCR. Shared by both the Jev and agent flow engines.
 func readScreen(c *devicekit.DeviceKitClient, ocr *ocrProc, fr *frames, pxPerPoint float64, tree bool) ([]types.ScreenElement, string, error) {
+	return readScreenFrame(c, ocr, fr, pxPerPoint, tree, nil)
+}
+
+func readScreenFrame(c *devicekit.DeviceKitClient, ocr *ocrProc, fr *frames, pxPerPoint float64, tree bool, onFrame func([]byte)) ([]types.ScreenElement, string, error) {
 	if tree || ocr == nil || fr == nil {
 		return dumpText(c)
 	}
 	img, err := fr.next()
 	if err != nil {
 		return nil, "", err
+	}
+	if onFrame != nil {
+		onFrame(img)
 	}
 	lines, err := ocr.read(img, pxPerPoint)
 	if err != nil {
@@ -465,11 +473,14 @@ func doGoal(c *devicekit.DeviceKitClient, args []string) error {
 	}
 	engine := resolveFlowEngine(o)
 	var agentProv flowProvider
+	var flowHTTP *http.Client
 	if engine == "agent" {
 		agentProv, err = resolveFlowProvider(o)
 		if err != nil {
 			return err
 		}
+		flowHTTP = newFlowHTTPClient()
+		warmFlowEndpoint(flowHTTP, agentProv.URL)
 	}
 	var getKey func() (string, error)
 	if engine == "jev" {
@@ -481,6 +492,7 @@ func doGoal(c *devicekit.DeviceKitClient, args []string) error {
 		go func() {
 			if u, err := url.Parse(jevURL); err == nil {
 				if r, err := jevHTTP.Head(u.Scheme + "://" + u.Host + "/"); err == nil {
+					_, _ = io.Copy(io.Discard, r.Body)
 					r.Body.Close()
 				}
 			}
@@ -522,27 +534,72 @@ func doGoal(c *devicekit.DeviceKitClient, args []string) error {
 			}
 		}
 	}
-	ws, err := c.GetWindowSize()
-	if err != nil {
-		return err
+	var (
+		ws     *devicekit.WindowSize
+		wsErr  error
+		ocr    *ocrProc
+		ocrErr error
+		fr     *frames
+		frErr  error
+	)
+	wantFrames := !o.tree || engine == "agent"
+	var wg sync.WaitGroup
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		ws, wsErr = c.GetWindowSize()
+	}()
+	if !o.tree {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			ocr, ocrErr = startOCR()
+		}()
+	}
+	if wantFrames {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			fr, frErr = startFrames(agentAddr)
+		}()
+	}
+	wg.Wait()
+	if wsErr != nil {
+		if ocr != nil {
+			ocr.close()
+		}
+		if fr != nil {
+			fr.stop()
+		}
+		return wsErr
 	}
 	w, h := ws.ScreenSize.Width, ws.ScreenSize.Height
-	var ocr *ocrProc
-	var fr *frames
 	if !o.tree {
-		if ocr, err = startOCR(); err == nil {
-			fr, err = startFrames(agentAddr)
-		}
-		if err != nil {
-			fmt.Fprintln(os.Stderr, "iph flow: "+err.Error()+"; using the slower accessibility tree")
+		if ocrErr != nil || frErr != nil {
+			sErr := ocrErr
+			if sErr == nil {
+				sErr = frErr
+			}
+			fmt.Fprintln(os.Stderr, "iph flow: "+sErr.Error()+"; using the slower accessibility tree")
 			if ocr != nil {
 				ocr.close()
+				ocr = nil
 			}
-			ocr = nil
+			if fr != nil {
+				fr.stop()
+				fr = nil
+			}
 		} else {
 			defer ocr.close()
 			defer fr.stop()
 		}
+	} else if fr != nil && frErr == nil {
+		defer fr.stop()
+	} else {
+		if fr != nil {
+			fr.stop()
+		}
+		fr = nil
 	}
 	// stream frames are streamScale% of the screen's pixels
 	pxPerPoint := float64(ws.Scale) * streamScale / 100
@@ -556,7 +613,7 @@ func doGoal(c *devicekit.DeviceKitClient, args []string) error {
 			fr:         fr,
 			forceTree:  o.tree,
 		}
-		agentRes, err := runFlowAgent(agentProv, o, drv, nil)
+		agentRes, err := runFlowAgent(agentProv, o, drv, flowHTTP)
 		if len(agentRes.LastObs.Els) > 0 {
 			remember(agentRes.LastObs.Els)
 		}

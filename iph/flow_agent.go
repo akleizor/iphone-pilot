@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"net/url"
 	"os"
@@ -229,6 +230,46 @@ func resolveFlowProvider(o doOpts) (flowProvider, error) {
 	}, nil
 }
 
+// newFlowHTTPClient returns a pooled HTTP/2-capable client shared by all
+// rounds of a flow so TLS and connections are paid once, not per call.
+func newFlowHTTPClient() *http.Client {
+	return &http.Client{
+		Timeout: 90 * time.Second,
+		Transport: &http.Transport{
+			Proxy:               http.ProxyFromEnvironment,
+			ForceAttemptHTTP2:   true,
+			MaxIdleConns:        8,
+			MaxIdleConnsPerHost: 4,
+			IdleConnTimeout:     90 * time.Second,
+			TLSHandshakeTimeout: 10 * time.Second,
+		},
+	}
+}
+
+// warmFlowEndpoint opens TCP+TLS (and HTTP/2) to the provider host in the
+// background. Draining and closing the body lets net/http keep the socket in
+// the idle pool, so the first real request skips the handshake.
+func warmFlowEndpoint(client *http.Client, rawURL string) {
+	u, err := url.Parse(strings.TrimSpace(rawURL))
+	if err != nil || u.Scheme == "" || u.Host == "" {
+		return
+	}
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		defer cancel()
+		req, err := http.NewRequestWithContext(ctx, http.MethodHead, u.Scheme+"://"+u.Host+"/", nil)
+		if err != nil {
+			return
+		}
+		resp, err := client.Do(req)
+		if err != nil {
+			return
+		}
+		_, _ = io.Copy(io.Discard, resp.Body)
+		resp.Body.Close()
+	}()
+}
+
 // ── Step schema, validation, and asymmetric risk gate ────────
 
 type flowFillField struct {
@@ -330,7 +371,17 @@ func targetFor(obs flowObs, ref string) *flowItem {
 
 func isEffortRejectBody(body string) bool {
 	lo := strings.ToLower(body)
-	for _, kw := range []string{"effort", "reasoning", "output_config", "unknown", "unsupported", "unrecognized", "extra_forbidden"} {
+	for _, kw := range []string{"effort", "reasoning", "output_config", "unknown field", "unsupported", "unrecognized", "extra_forbidden", "extra inputs are not permitted"} {
+		if strings.Contains(lo, kw) {
+			return true
+		}
+	}
+	return false
+}
+
+func isEagerRejectBody(body string) bool {
+	lo := strings.ToLower(body)
+	for _, kw := range []string{"eager_input_streaming", "unknown field", "unrecognized", "extra_forbidden", "extra inputs are not permitted", "not supported"} {
 		if strings.Contains(lo, kw) {
 			return true
 		}
@@ -751,7 +802,7 @@ const flowSystemPrompt = `Operate a real iPhone via "iphone".
 2. Use "fill" for multi-field forms (atomic on-device, optional "submit"); "value_name" for caller values or secret; never invent credentials.
 3. Use 0..1000 (x,y) only with no ref/label (icons, canvases, images); zoom small/crowded targets first with "zoom" [x1,y1,x2,y2], then coords are 0..1000 in the crop.
 4. Set "effect" on every step: "benign", "mutating", "irreversible" (buy/pay/delete/send/sign-out/reset/erase); never irreversible unless required by the goal.
-5. "done" only when the screen visibly meets the goal; "blocked" on permission, CAPTCHA, error, or missing credential.`
+5. "done" only when the screen visibly meets the goal; "blocked" on permission, CAPTCHA, error, or missing credential. When a batch finishes the goal, set "expect" to distinctive post-action screen text to verify locally and finish without an extra round.`
 
 const iphoneToolDescription = "Execute 1..8 iPhone UI actions."
 
@@ -801,6 +852,7 @@ func iphoneToolSchema() map[string]any {
 					"required": []string{"action"},
 				},
 			},
+			"expect": map[string]any{"type": "string"},
 		},
 		"required": []string{"steps"},
 	}
@@ -840,7 +892,8 @@ var errSurfaceDrifted = errors.New("screen changed externally during inference")
 
 func runFlowAgent(prov flowProvider, o doOpts, drv flowDriver, httpClient *http.Client) (flowAgentResult, error) {
 	if httpClient == nil {
-		httpClient = &http.Client{Timeout: 90 * time.Second}
+		httpClient = newFlowHTTPClient()
+		warmFlowEndpoint(httpClient, prov.URL)
 	}
 	values := make(map[string]string, len(o.values))
 	var valNames []string
@@ -860,11 +913,14 @@ func runFlowAgent(prov flowProvider, o doOpts, drv flowDriver, httpClient *http.
 		baseEffort = "low"
 	}
 	effortSupported := baseEffort != "none"
+	eagerSupported := true
 
 	start := time.Now()
 	var prevObs *flowObs
 	var lastSig string
 	var lastText string
+	pendingExpect := ""
+	pendingExpectPrevSig := ""
 	var activeShot *flowShot
 	var activeZoom *normRegion
 	var zoomBaseThumb *flowImage
@@ -886,6 +942,12 @@ func runFlowAgent(prov flowProvider, o doOpts, drv flowDriver, httpClient *http.
 			return res, err
 		}
 		res.LastObs = obs
+		if pendingExpect != "" && obs.Sig != pendingExpectPrevSig && untilSeen(pendingExpect, obs.Text) {
+			res.Elapsed = time.Since(start)
+			fmt.Printf("done: verified %q on screen after %d action(s) in %.1fs\n", pendingExpect, res.Actions, res.Elapsed.Seconds())
+			return res, nil
+		}
+		pendingExpect = ""
 		if lastSig != "" {
 			if obs.Sig == lastSig {
 				noChangeRounds++
@@ -1126,12 +1188,28 @@ func runFlowAgent(prov flowProvider, o doOpts, drv flowDriver, httpClient *http.
 		}
 
 		tLLM := time.Now()
-		sr, callErr := callFlowLLM(callCtx, httpClient, prov, msgs, curEffort, effortSupported, !o.noStream, onStreamStep)
-		// HTTP 400 fallback only when endpoint rejects the effort/reasoning parameter
+		includeEager := !o.noStream && eagerSupported
+		sr, callErr := callFlowLLM(callCtx, httpClient, prov, msgs, curEffort, effortSupported, includeEager, !o.noStream, onStreamStep)
+		// HTTP 400 fallback: named eager_input_streaming rejection first, then
+		// effort/reasoning parameters, then a generic eager rejection.
 		var httpErr *httpStatusError
-		if errors.As(callErr, &httpErr) && httpErr.Status == 400 && effortSupported && curEffort != "none" && pipeExecuted == 0 && isEffortRejectBody(httpErr.Body) {
-			effortSupported = false
-			sr, callErr = callFlowLLM(callCtx, httpClient, prov, msgs, "none", false, !o.noStream, onStreamStep)
+		if errors.As(callErr, &httpErr) && httpErr.Status == 400 && pipeExecuted == 0 {
+			if eagerSupported && !o.noStream && strings.Contains(strings.ToLower(httpErr.Body), "eager_input_streaming") {
+				eagerSupported = false
+				sr, callErr = callFlowLLM(callCtx, httpClient, prov, msgs, curEffort, effortSupported, false, !o.noStream, onStreamStep)
+			}
+			if errors.As(callErr, &httpErr) && httpErr.Status == 400 && effortSupported && curEffort != "none" && pipeExecuted == 0 && isEffortRejectBody(httpErr.Body) {
+				effortSupported = false
+				sr, callErr = callFlowLLM(callCtx, httpClient, prov, msgs, "none", false, !o.noStream && eagerSupported, !o.noStream, onStreamStep)
+				if errors.As(callErr, &httpErr) && httpErr.Status == 400 && pipeExecuted == 0 && eagerSupported && !o.noStream && isEagerRejectBody(httpErr.Body) {
+					eagerSupported = false
+					sr, callErr = callFlowLLM(callCtx, httpClient, prov, msgs, "none", false, false, !o.noStream, onStreamStep)
+				}
+			}
+			if errors.As(callErr, &httpErr) && httpErr.Status == 400 && pipeExecuted == 0 && eagerSupported && !o.noStream && isEagerRejectBody(httpErr.Body) {
+				eagerSupported = false
+				sr, callErr = callFlowLLM(callCtx, httpClient, prov, msgs, curEffort, effortSupported, false, !o.noStream, onStreamStep)
+			}
 		}
 		if stopWatch != nil {
 			stopWatch()
@@ -1195,7 +1273,8 @@ func runFlowAgent(prov flowProvider, o doOpts, drv flowDriver, httpClient *http.
 			argsJSON = extractFallbackJSON(sr.Text)
 		}
 		var batch struct {
-			Steps []flowStep `json:"steps"`
+			Steps  []flowStep `json:"steps"`
+			Expect string     `json:"expect"`
 		}
 		if err := json.Unmarshal([]byte(argsJSON), &batch); err != nil {
 			if pipeExecuted > 0 {
@@ -1319,7 +1398,23 @@ func runFlowAgent(prov flowProvider, o doOpts, drv flowDriver, httpClient *http.
 		if stepErr != nil {
 			escalateNext = true
 		}
+		if exp := strings.TrimSpace(batch.Expect); stepErr == nil && pipeErr == nil && !o.dryRun && o.until == "" && exp != "" && !untilSeen(exp, obs.Text) {
+			pendingExpect = exp
+			pendingExpectPrevSig = lastSig
+		} else {
+			pendingExpect = ""
+		}
 		useTree = o.tree || len(o.values) > 0
+	}
+	if pendingExpect != "" {
+		if obs, err := drv.Observe(lastText, useTree); err == nil {
+			res.LastObs = obs
+			if obs.Sig != pendingExpectPrevSig && untilSeen(pendingExpect, obs.Text) {
+				res.Elapsed = time.Since(start)
+				fmt.Printf("done: verified %q on screen after %d action(s) in %.1fs\n", pendingExpect, res.Actions, res.Elapsed.Seconds())
+				return res, nil
+			}
+		}
 	}
 	res.Elapsed = time.Since(start)
 	return res, fmt.Errorf("step budget (%d) used up without done after %.1fs; run 'iph dump'", o.steps, res.Elapsed.Seconds())
@@ -1495,22 +1590,27 @@ func applyAnthropicCacheControl(msgs []map[string]any) []map[string]any {
 	return out
 }
 
-func callFlowLLM(ctx context.Context, client *http.Client, prov flowProvider, msgs []map[string]any, effort string, includeEffort bool, stream bool, onStep func(json.RawMessage) error) (streamResult, error) {
+func callFlowLLM(ctx context.Context, client *http.Client, prov flowProvider, msgs []map[string]any, effort string, includeEffort bool, includeEager bool, stream bool, onStep func(json.RawMessage) error) (streamResult, error) {
 	if prov.Kind == "anthropic" {
+		tool := map[string]any{
+			"name":          "iphone",
+			"description":   iphoneToolDescription,
+			"input_schema":  iphoneToolSchema(),
+			"cache_control": map[string]any{"type": "ephemeral"},
+		}
+		if includeEager {
+			tool["eager_input_streaming"] = true
+		}
 		body := map[string]any{
 			"model":      prov.Model,
 			"max_tokens": 2048,
-			"system": []map[string]any{{
-				"type":          "text",
-				"text":          flowSystemPrompt,
-				"cache_control": map[string]any{"type": "ephemeral"},
-			}},
-			"tools": []map[string]any{{
-				"name":          "iphone",
-				"description":   iphoneToolDescription,
-				"input_schema":  iphoneToolSchema(),
-				"cache_control": map[string]any{"type": "ephemeral"},
-			}},
+			"system": []map[string]any{
+				{
+					"type":          "text",
+					"text":          flowSystemPrompt,
+					"cache_control": map[string]any{"type": "ephemeral"},
+				}},
+			"tools":       []map[string]any{tool},
 			"tool_choice": map[string]any{"type": "auto"},
 			"messages":    applyAnthropicCacheControl(msgs),
 		}
@@ -1552,6 +1652,9 @@ type livePhoneDriver struct {
 	ocr        *ocrProc
 	fr         *frames
 	forceTree  bool
+	rawMu      sync.Mutex
+	lastRaw    []byte
+	lastRawAt  time.Time
 }
 
 func (d *livePhoneDriver) ScreenSize() (int, int) {
@@ -1692,20 +1795,46 @@ func (d *livePhoneDriver) buildObs(els []types.ScreenElement, text, mode, appNam
 	}
 }
 
+func (d *livePhoneDriver) cacheRawFrame(img []byte) {
+	d.rawMu.Lock()
+	d.lastRaw = img
+	d.lastRawAt = time.Now()
+	d.rawMu.Unlock()
+}
+
+// takeCachedRaw returns the frame just OCR'd, once, within 300 ms so Shot
+// does not wait for another MJPEG frame after Observe.
+func (d *livePhoneDriver) takeCachedRaw() ([]byte, bool) {
+	d.rawMu.Lock()
+	defer d.rawMu.Unlock()
+	if len(d.lastRaw) > 0 && time.Since(d.lastRawAt) < 300*time.Millisecond {
+		raw := d.lastRaw
+		d.lastRaw = nil
+		d.lastRawAt = time.Time{}
+		return raw, true
+	}
+	return nil, false
+}
+
 func (d *livePhoneDriver) Observe(beforeText string, useTree bool) (flowObs, error) {
 	tree := d.forceTree || useTree || d.ocr == nil || d.fr == nil
 	readOnce := func() ([]types.ScreenElement, string, error) {
-		return readScreen(d.c, d.ocr, d.fr, d.pxPerPoint, tree)
+		return readScreenFrame(d.c, d.ocr, d.fr, d.pxPerPoint, tree, d.cacheRawFrame)
 	}
+	appCh := make(chan string, 1)
+	go func() {
+		name, _ := d.activeApp()
+		appCh <- name
+	}()
 	els, text, err := settled(readOnce, beforeText, !tree)
 	if err != nil {
 		return flowObs{}, err
 	}
+	appName := <-appCh
 	mode := "ocr"
 	if tree {
 		mode = "tree"
 	}
-	appName, _ := d.activeApp()
 	return d.buildObs(els, text, mode, appName), nil
 }
 
@@ -1714,8 +1843,12 @@ func (d *livePhoneDriver) Shot(crop *[4]float64) (flowShot, error) {
 	// close-up zoom uses full-resolution TakeScreenshot() for crisp small-text crops.
 	var raw []byte
 	var err error
-	if crop == nil && d.fr != nil {
-		raw, err = d.fr.next()
+	if crop == nil {
+		if cached, ok := d.takeCachedRaw(); ok {
+			raw = cached
+		} else if d.fr != nil {
+			raw, err = d.fr.next()
+		}
 	}
 	if len(raw) == 0 || err != nil {
 		raw, err = d.c.TakeScreenshot()
