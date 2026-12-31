@@ -369,9 +369,9 @@ func targetFor(obs flowObs, ref string) *flowItem {
 	return nil
 }
 
-func isEffortRejectBody(body string) bool {
+func rejectBodyContains(body string, kws ...string) bool {
 	lo := strings.ToLower(body)
-	for _, kw := range []string{"effort", "reasoning", "output_config", "unknown field", "unsupported", "unrecognized", "extra_forbidden", "extra inputs are not permitted"} {
+	for _, kw := range kws {
 		if strings.Contains(lo, kw) {
 			return true
 		}
@@ -379,14 +379,12 @@ func isEffortRejectBody(body string) bool {
 	return false
 }
 
+func isEffortRejectBody(body string) bool {
+	return rejectBodyContains(body, "effort", "reasoning", "output_config", "unknown field", "unsupported", "unrecognized", "extra_forbidden", "extra inputs are not permitted")
+}
+
 func isEagerRejectBody(body string) bool {
-	lo := strings.ToLower(body)
-	for _, kw := range []string{"eager_input_streaming", "unknown field", "unrecognized", "extra_forbidden", "extra inputs are not permitted", "not supported"} {
-		if strings.Contains(lo, kw) {
-			return true
-		}
-	}
-	return false
+	return rejectBodyContains(body, "eager_input_streaming", "unknown field", "unrecognized", "extra_forbidden", "extra inputs are not permitted", "not supported")
 }
 
 var (
@@ -933,6 +931,15 @@ func runFlowAgent(prov flowProvider, o doOpts, drv flowDriver, httpClient *http.
 	var res flowAgentResult
 	res.CanSave = true
 
+	verifyPendingExpect := func(obs flowObs) bool {
+		if pendingExpect == "" || obs.Sig == pendingExpectPrevSig || !untilSeen(pendingExpect, obs.Text) {
+			return false
+		}
+		res.Elapsed = time.Since(start)
+		fmt.Printf("done: verified %q on screen after %d action(s) in %.1fs\n", pendingExpect, res.Actions, res.Elapsed.Seconds())
+		return true
+	}
+
 	var roundNotes []string
 
 	for round := 1; round <= o.steps; round++ {
@@ -942,9 +949,7 @@ func runFlowAgent(prov flowProvider, o doOpts, drv flowDriver, httpClient *http.
 			return res, err
 		}
 		res.LastObs = obs
-		if pendingExpect != "" && obs.Sig != pendingExpectPrevSig && untilSeen(pendingExpect, obs.Text) {
-			res.Elapsed = time.Since(start)
-			fmt.Printf("done: verified %q on screen after %d action(s) in %.1fs\n", pendingExpect, res.Actions, res.Elapsed.Seconds())
+		if verifyPendingExpect(obs) {
 			return res, nil
 		}
 		pendingExpect = ""
@@ -1190,26 +1195,26 @@ func runFlowAgent(prov flowProvider, o doOpts, drv flowDriver, httpClient *http.
 		tLLM := time.Now()
 		includeEager := !o.noStream && eagerSupported
 		sr, callErr := callFlowLLM(callCtx, httpClient, prov, msgs, curEffort, effortSupported, includeEager, !o.noStream, onStreamStep)
-		// HTTP 400 fallback: named eager_input_streaming rejection first, then
-		// effort/reasoning parameters, then a generic eager rejection.
-		var httpErr *httpStatusError
-		if errors.As(callErr, &httpErr) && httpErr.Status == 400 && pipeExecuted == 0 {
-			if eagerSupported && !o.noStream && strings.Contains(strings.ToLower(httpErr.Body), "eager_input_streaming") {
-				eagerSupported = false
-				sr, callErr = callFlowLLM(callCtx, httpClient, prov, msgs, curEffort, effortSupported, false, !o.noStream, onStreamStep)
+		// HTTP 400 fallback: drop one rejected optional feature per attempt —
+		// named eager_input_streaming first, then effort, then generic eager.
+	retry400:
+		for attempt := 0; attempt < 3; attempt++ {
+			var httpErr *httpStatusError
+			if !errors.As(callErr, &httpErr) || httpErr.Status != 400 || pipeExecuted > 0 {
+				break
 			}
-			if errors.As(callErr, &httpErr) && httpErr.Status == 400 && effortSupported && curEffort != "none" && pipeExecuted == 0 && isEffortRejectBody(httpErr.Body) {
+			switch {
+			case eagerSupported && !o.noStream && strings.Contains(strings.ToLower(httpErr.Body), "eager_input_streaming"):
+				eagerSupported = false
+			case effortSupported && curEffort != "none" && isEffortRejectBody(httpErr.Body):
 				effortSupported = false
-				sr, callErr = callFlowLLM(callCtx, httpClient, prov, msgs, "none", false, !o.noStream && eagerSupported, !o.noStream, onStreamStep)
-				if errors.As(callErr, &httpErr) && httpErr.Status == 400 && pipeExecuted == 0 && eagerSupported && !o.noStream && isEagerRejectBody(httpErr.Body) {
-					eagerSupported = false
-					sr, callErr = callFlowLLM(callCtx, httpClient, prov, msgs, "none", false, false, !o.noStream, onStreamStep)
-				}
-			}
-			if errors.As(callErr, &httpErr) && httpErr.Status == 400 && pipeExecuted == 0 && eagerSupported && !o.noStream && isEagerRejectBody(httpErr.Body) {
+				curEffort = "none"
+			case eagerSupported && !o.noStream && isEagerRejectBody(httpErr.Body):
 				eagerSupported = false
-				sr, callErr = callFlowLLM(callCtx, httpClient, prov, msgs, curEffort, effortSupported, false, !o.noStream, onStreamStep)
+			default:
+				break retry400
 			}
+			sr, callErr = callFlowLLM(callCtx, httpClient, prov, msgs, curEffort, effortSupported, !o.noStream && eagerSupported, !o.noStream, onStreamStep)
 		}
 		if stopWatch != nil {
 			stopWatch()
@@ -1409,9 +1414,7 @@ func runFlowAgent(prov flowProvider, o doOpts, drv flowDriver, httpClient *http.
 	if pendingExpect != "" {
 		if obs, err := drv.Observe(lastText, useTree); err == nil {
 			res.LastObs = obs
-			if obs.Sig != pendingExpectPrevSig && untilSeen(pendingExpect, obs.Text) {
-				res.Elapsed = time.Since(start)
-				fmt.Printf("done: verified %q on screen after %d action(s) in %.1fs\n", pendingExpect, res.Actions, res.Elapsed.Seconds())
+			if verifyPendingExpect(obs) {
 				return res, nil
 			}
 		}

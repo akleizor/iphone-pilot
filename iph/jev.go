@@ -15,10 +15,8 @@ import (
 	"bytes"
 	"encoding/json"
 	"fmt"
-	"io"
 	"math"
 	"net/http"
-	"net/url"
 	"os"
 	"strconv"
 	"strings"
@@ -489,14 +487,7 @@ func doGoal(c *devicekit.DeviceKitClient, args []string) error {
 		getKey = sync.OnceValues(jevKey)
 		go getKey()
 		// Open the connection to Jev now, so step 1 does not pay the handshake.
-		go func() {
-			if u, err := url.Parse(jevURL); err == nil {
-				if r, err := jevHTTP.Head(u.Scheme + "://" + u.Host + "/"); err == nil {
-					_, _ = io.Copy(io.Discard, r.Body)
-					r.Body.Close()
-				}
-			}
-		}()
+		warmFlowEndpoint(jevHTTP, jevURL)
 	}
 	// A goal that names a Settings page opens it by deep link (~0.4 s);
 	// Jev then only checks or finishes.
@@ -542,7 +533,7 @@ func doGoal(c *devicekit.DeviceKitClient, args []string) error {
 		fr     *frames
 		frErr  error
 	)
-	wantFrames := !o.tree || engine == "agent"
+	wantFrames := !o.tree || (engine == "agent" && o.vision == "always")
 	var wg sync.WaitGroup
 	wg.Add(1)
 	go func() {
@@ -564,13 +555,18 @@ func doGoal(c *devicekit.DeviceKitClient, args []string) error {
 		}()
 	}
 	wg.Wait()
-	if wsErr != nil {
+	cleanup := func() {
 		if ocr != nil {
 			ocr.close()
+			ocr = nil
 		}
 		if fr != nil {
 			fr.stop()
+			fr = nil
 		}
+	}
+	if wsErr != nil {
+		cleanup()
 		return wsErr
 	}
 	w, h := ws.ScreenSize.Width, ws.ScreenSize.Height
@@ -581,25 +577,14 @@ func doGoal(c *devicekit.DeviceKitClient, args []string) error {
 				sErr = frErr
 			}
 			fmt.Fprintln(os.Stderr, "iph flow: "+sErr.Error()+"; using the slower accessibility tree")
-			if ocr != nil {
-				ocr.close()
-				ocr = nil
-			}
-			if fr != nil {
-				fr.stop()
-				fr = nil
-			}
+			cleanup()
 		} else {
-			defer ocr.close()
-			defer fr.stop()
+			defer cleanup()
 		}
 	} else if fr != nil && frErr == nil {
-		defer fr.stop()
+		defer cleanup()
 	} else {
-		if fr != nil {
-			fr.stop()
-		}
-		fr = nil
+		cleanup()
 	}
 	// stream frames are streamScale% of the screen's pixels
 	pxPerPoint := float64(ws.Scale) * streamScale / 100
