@@ -124,6 +124,14 @@ func encodeFlowJPEG(img flowImage, quality int) ([]byte, error) {
 	return buf.Bytes(), nil
 }
 
+const (
+	flowFullMaxEdge   = 768
+	flowFullJPEGQual  = 65
+	flowZoomMaxEdge   = 1000
+	flowZoomJPEGQual  = 80
+	flowRawCompactMax = 60 * 1024
+)
+
 func makeFlowShot(raw []byte, screenW, screenH int, crop *[4]float64) (flowShot, error) {
 	full, err := decodeFlowImage(raw)
 	if err != nil {
@@ -131,17 +139,20 @@ func makeFlowShot(raw []byte, screenW, screenH int, crop *[4]float64) (flowShot,
 	}
 	var region *normRegion
 	view := full
+	maxEdge, quality := flowFullMaxEdge, flowFullJPEGQual
 	if crop != nil {
 		c, r := cropFlowRegion(full, *crop)
 		view = c
 		region = &r
+		maxEdge, quality = flowZoomMaxEdge, flowZoomJPEGQual
 	}
-	encodedView := resizeFlowImage(view, 1000)
+	encodedView := resizeFlowImage(view, maxEdge)
 	var jpg []byte
-	if crop == nil && encodedView.Width == full.Width && encodedView.Height == full.Height && len(raw) > 2 && raw[0] == 0xff && raw[1] == 0xd8 {
+	isRawJPEG := len(raw) > 2 && raw[0] == 0xff && raw[1] == 0xd8
+	if crop == nil && encodedView.Width == full.Width && encodedView.Height == full.Height && isRawJPEG && len(raw) <= flowRawCompactMax {
 		jpg = raw
 	} else {
-		jpg, err = encodeFlowJPEG(encodedView, 75)
+		jpg, err = encodeFlowJPEG(encodedView, quality)
 		if err != nil {
 			return flowShot{}, err
 		}

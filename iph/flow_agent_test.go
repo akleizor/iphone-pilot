@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"fmt"
 	"image"
@@ -15,6 +16,8 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/mobile-next/mobilecli/types"
 )
 
 func makeSolidRGBA(w, h int, c color.NRGBA) flowImage {
@@ -375,16 +378,6 @@ func TestValidateFlowBatchAndDeltaAndCacheCompaction(t *testing.T) {
 	if !strings.Contains(delta, "Unchanged controls (still valid): @e1..@e2") || !strings.Contains(delta, `(on)`) {
 		t.Fatalf("unexpected delta:\n%s", delta)
 	}
-
-	// Append-only compaction
-	var msgs []map[string]any
-	for i := 0; i < 10; i++ {
-		msgs = append(msgs, map[string]any{"role": "user", "id": i})
-	}
-	compacted := compactMessagesForCache(msgs, 8, 2)
-	if len(compacted) != 5 || compacted[0]["id"] != 0 || compacted[4]["id"] != 9 {
-		t.Fatalf("compacted = %v", compacted)
-	}
 }
 
 type fakeFlowDriver struct {
@@ -666,4 +659,229 @@ func TestRunFlowAgentRiskAbortAndMidBatchModalAndWatcher(t *testing.T) {
 	if err != nil || driftCalls.Load() != 2 {
 		t.Fatalf("watcher drift test: err=%v calls=%d", err, driftCalls.Load())
 	}
+}
+
+func flowTestStr(s string) *string { return &s }
+
+func flowTestItem(ref, typ, label string, x, y, w, h int) flowItem {
+	return flowItem{
+		Ref: ref, Type: typ, Label: label,
+		El: &types.ScreenElement{
+			Ref: ref, Type: typ, Label: flowTestStr(label),
+			Rect: types.ScreenElementRect{X: x, Y: y, Width: w, Height: h},
+		},
+	}
+}
+
+func TestMakeFlowShotResolutionAndPassthrough(t *testing.T) {
+	full := makeSolidRGBA(900, 1900, color.NRGBA{60, 90, 120, 255})
+	pngBytes := encodeTestPNG(t, full)
+
+	shot, err := makeFlowShot(pngBytes, 393, 852, nil)
+	if err != nil {
+		t.Fatalf("full-screen makeFlowShot err: %v", err)
+	}
+	if shot.Region != nil {
+		t.Fatalf("full-screen shot has region: %+v", shot.Region)
+	}
+	rawJPG, err := base64.StdEncoding.DecodeString(shot.Base64)
+	if err != nil {
+		t.Fatalf("decode base64: %v", err)
+	}
+	dec, err := decodeFlowImage(rawJPG)
+	if err != nil {
+		t.Fatalf("decode full-screen jpeg: %v", err)
+	}
+	if max(dec.Width, dec.Height) > 768 {
+		t.Fatalf("full-screen maxEdge = %d, want <= 768 (%dx%d)", max(dec.Width, dec.Height), dec.Width, dec.Height)
+	}
+
+	box := [4]float64{100, 100, 700, 700}
+	zshot, err := makeFlowShot(pngBytes, 393, 852, &box)
+	if err != nil {
+		t.Fatalf("zoom makeFlowShot err: %v", err)
+	}
+	if zshot.Region == nil {
+		t.Fatal("zoom shot missing Region")
+	}
+	zJPG, err := base64.StdEncoding.DecodeString(zshot.Base64)
+	if err != nil {
+		t.Fatalf("decode zoom base64: %v", err)
+	}
+	zdec, err := decodeFlowImage(zJPG)
+	if err != nil {
+		t.Fatalf("decode zoom jpeg: %v", err)
+	}
+	if max(zdec.Width, zdec.Height) != 1000 {
+		t.Fatalf("zoom maxEdge = %d, want 1000 (%dx%d)", max(zdec.Width, zdec.Height), zdec.Width, zdec.Height)
+	}
+
+	// Compact raw JPEG at full-screen size passes through byte-for-byte.
+	small := makeSolidRGBA(80, 160, color.NRGBA{50, 60, 70, 255})
+	pngSmall := encodeTestPNG(t, small)
+	if smallShot, err := makeFlowShot(pngSmall, 393, 852, nil); err != nil {
+		t.Fatalf("small makeFlowShot err: %v", err)
+	} else if smallShot.Base64 == base64.StdEncoding.EncodeToString(pngSmall) {
+		t.Fatal("non-JPEG input passed through without re-encoding")
+	}
+	smallJPG, err := encodeFlowJPEG(small, 80)
+	if err != nil {
+		t.Fatalf("encode small jpeg: %v", err)
+	}
+	if len(smallJPG) > flowRawCompactMax {
+		t.Fatalf("small jpeg unexpectedly large: %d", len(smallJPG))
+	}
+	passShot, err := makeFlowShot(smallJPG, 393, 852, nil)
+	if err != nil {
+		t.Fatalf("passthrough makeFlowShot err: %v", err)
+	}
+	if passShot.Base64 != base64.StdEncoding.EncodeToString(smallJPG) {
+		t.Fatal("compact raw JPEG did not pass through unchanged")
+	}
+
+	// Bloated raw JPEG within maxEdge still gets re-encoded at quality 65.
+	noisy := flowImage{Width: 600, Height: 600, RGBA: make([]byte, 600*600*4)}
+	state := uint32(0x12345678)
+	for i := 0; i < 600*600; i++ {
+		state ^= state << 13
+		state ^= state >> 17
+		state ^= state << 5
+		b := byte(state)
+		off := i * 4
+		noisy.RGBA[off], noisy.RGBA[off+1], noisy.RGBA[off+2], noisy.RGBA[off+3] = b, b^0x5a, byte(state>>8), 255
+	}
+	bloated, err := encodeFlowJPEG(noisy, 100)
+	if err != nil {
+		t.Fatalf("encode bloated jpeg: %v", err)
+	}
+	if len(bloated) <= flowRawCompactMax {
+		t.Fatalf("test fixture not bloated: %d <= %d", len(bloated), flowRawCompactMax)
+	}
+	reShot, err := makeFlowShot(bloated, 393, 852, nil)
+	if err != nil {
+		t.Fatalf("bloated makeFlowShot err: %v", err)
+	}
+	if reShot.Base64 == base64.StdEncoding.EncodeToString(bloated) {
+		t.Fatal("bloated raw JPEG passed through without re-encoding")
+	}
+	reJPG, err := base64.StdEncoding.DecodeString(reShot.Base64)
+	if err != nil {
+		t.Fatalf("decode re-encoded base64: %v", err)
+	}
+	if len(reJPG) >= len(bloated) {
+		t.Fatalf("re-encoded jpeg not smaller: %d >= %d", len(reJPG), len(bloated))
+	}
+}
+
+func TestDedupeFlowItems(t *testing.T) {
+	// iOS emits both Cell and Button for the same row -> keep Button only.
+	items := []flowItem{
+		flowTestItem("@e1", "Cell", "Display & Text Size", 16, 100, 361, 44),
+		flowTestItem("@e2", "Button", "Display & Text Size", 16, 100, 361, 44),
+	}
+	got := dedupeFlowItems(items)
+	if len(got) != 1 || got[0].Ref != "@e2" || got[0].Type != "Button" {
+		t.Fatalf("dedupe Cell+Button = %+v, want single Button @e2", got)
+	}
+
+	// Case-insensitive and whitespace-trimmed label match; Switch beats Button.
+	items = []flowItem{
+		flowTestItem("@e1", "Button", "Bold Text", 16, 200, 361, 44),
+		flowTestItem("@e2", "Switch", "  bold text ", 16, 200, 361, 44),
+		flowTestItem("@e3", "StaticText", "Unrelated", 16, 260, 361, 20),
+	}
+	got = dedupeFlowItems(items)
+	if len(got) != 2 || got[0].Ref != "@e2" || got[1].Ref != "@e3" {
+		t.Fatalf("dedupe Switch preference/order = %+v", got)
+	}
+
+	// Two buttons with the same label on different rows (>16pt apart) both survive.
+	items = []flowItem{
+		flowTestItem("@e1", "Button", "Delete", 16, 200, 120, 44),
+		flowTestItem("@e2", "Button", "Delete", 16, 260, 120, 44),
+		flowTestItem("@e3", "Button", "Cancel", 16, 320, 120, 44),
+	}
+	got = dedupeFlowItems(items)
+	if len(got) != 3 || got[0].Ref != "@e1" || got[1].Ref != "@e2" || got[2].Ref != "@e3" {
+		t.Fatalf("dedupe distinct same-label buttons = %+v", got)
+	}
+
+	// Reading order of surviving items is preserved even when a later duplicate wins.
+	items = []flowItem{
+		flowTestItem("@e1", "Button", "Alpha", 16, 100, 361, 44),
+		flowTestItem("@e2", "Cell", "Alpha", 16, 100, 361, 44),
+		flowTestItem("@e3", "Button", "Beta", 16, 160, 361, 44),
+		flowTestItem("@e4", "Switch", "Gamma", 16, 220, 361, 44),
+		flowTestItem("@e5", "Cell", "Gamma", 16, 220, 361, 44),
+	}
+	got = dedupeFlowItems(items)
+	if len(got) != 3 || got[0].Ref != "@e1" || got[1].Ref != "@e3" || got[2].Ref != "@e4" {
+		t.Fatalf("dedupe order = %+v", got)
+	}
+
+	// buildObs deduplicates and rebuilds ByRef so stale refs are gone.
+	cellLabel := "Display & Text Size"
+	els := []types.ScreenElement{{
+		Ref: "@e1", Type: "Cell", Label: flowTestStr(cellLabel),
+		Rect: types.ScreenElementRect{X: 16, Y: 120, Width: 361, Height: 44},
+		Children: []types.ScreenElement{{
+			Ref: "@e2", Type: "Button", Label: flowTestStr(cellLabel),
+			Rect: types.ScreenElementRect{X: 16, Y: 120, Width: 361, Height: 44},
+		}},
+	}}
+	d := &livePhoneDriver{w: 393, h: 852}
+	obs := d.buildObs(els, "", "tree", "Settings")
+	if len(obs.Items) != 1 || obs.Items[0].Ref != "@e2" || obs.Items[0].Type != "Button" {
+		t.Fatalf("buildObs items = %+v, want single Button @e2", obs.Items)
+	}
+	if _, ok := obs.ByRef["@e1"]; ok {
+		t.Fatal("buildObs kept stale duplicate ref @e1 in ByRef")
+	}
+	if _, ok := obs.ByRef["@e2"]; !ok {
+		t.Fatal("buildObs missing surviving ref @e2 in ByRef")
+	}
+}
+
+func TestCompactMessagesForCacheEarlyCompaction(t *testing.T) {
+	mk := func(n int) []map[string]any {
+		msgs := make([]map[string]any, n)
+		for i := range msgs {
+			msgs[i] = map[string]any{"role": "user", "id": i}
+		}
+		return msgs
+	}
+
+	// Append-only at or below highWater 4.
+	if got := compactMessagesForCache(mk(4), 4, 1); len(got) != 4 {
+		t.Fatalf("len 4 compacted to %d, want append-only 4", len(got))
+	}
+
+	// Normal (4,1): keep first message + latest 1 round (2 messages).
+	got := compactMessagesForCache(mk(5), 4, 1)
+	if len(got) != 3 || got[0]["id"] != 0 || got[1]["id"] != 3 || got[2]["id"] != 4 {
+		t.Fatalf("(4,1) compacted = %v, want ids [0 3 4]", idsOf(got))
+	}
+
+	// Zoom (4,2): keep first message + latest 2 rounds (4 messages).
+	got = compactMessagesForCache(mk(6), 4, 2)
+	if len(got) != 5 || got[0]["id"] != 0 || got[1]["id"] != 2 || got[4]["id"] != 5 {
+		t.Fatalf("(4,2) compacted = %v, want ids [0 2 3 4 5]", idsOf(got))
+	}
+	// At len 5, (4,2) keeps everything because 1+tail == 5.
+	if got := compactMessagesForCache(mk(5), 4, 2); len(got) != 5 {
+		t.Fatalf("(4,2) len 5 compacted to %d, want 5", len(got))
+	}
+	// (4,1) on len 6 keeps first + latest pair.
+	got = compactMessagesForCache(mk(6), 4, 1)
+	if len(got) != 3 || got[0]["id"] != 0 || got[1]["id"] != 4 || got[2]["id"] != 5 {
+		t.Fatalf("(4,1) len 6 compacted = %v, want ids [0 4 5]", idsOf(got))
+	}
+}
+
+func idsOf(msgs []map[string]any) []int {
+	out := make([]int, len(msgs))
+	for i, m := range msgs {
+		out[i] = m["id"].(int)
+	}
+	return out
 }

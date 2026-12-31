@@ -704,15 +704,21 @@ func formatSurfaceDelta(prev *flowObs, cur flowObs) string {
 
 // ── Prompt-cache compaction & Effort escalation ──────────────
 
+const (
+	flowCompactHighWater = 4
+	flowCompactKeep      = 1
+	flowCompactKeepZoom  = 2
+)
+
 // compactMessagesForCache keeps messages append-only until length exceeds
-// highWater (8), then trims oldest pairs while retaining the first user message
-// + latest keepPairs (2) rounds so Anthropic prompt caches stay warm.
+// highWater, then trims oldest pairs while retaining the first user message
+// + latest keepPairs rounds so Anthropic prompt caches stay warm.
 func compactMessagesForCache(msgs []map[string]any, highWater, keepPairs int) []map[string]any {
 	if highWater <= 0 {
-		highWater = 8
+		highWater = flowCompactHighWater
 	}
 	if keepPairs <= 0 {
-		keepPairs = 2
+		keepPairs = flowCompactKeep
 	}
 	if len(msgs) <= highWater {
 		return msgs
@@ -740,13 +746,14 @@ func escalateEffort(cur string) string {
 
 // ── Tool schema & System prompt ──────────────────────────────
 
-const flowSystemPrompt = `You operate a real iPhone through the single tool "iphone".
-Rules:
-1. Batch 1..8 confident ordered steps per turn. Use "@eN" refs from the current screen when known, or dynamic "label" for controls inside a sheet/alert opened by an earlier step in the same batch.
-2. Prefer "fill" for multi-field forms (atomic on-device form fill with optional "submit"). Use "value_name" for any caller-supplied value or secret (never invent credentials).
-3. Use 0..1000 normalized (x, y) coordinates only when no ref or label exists (icons, canvases, images). For small or crowded targets call "zoom" with [x1,y1,x2,y2] first; in a zoomed image coordinates are 0..1000 inside the crop.
-4. Set "effect" honestly on every step ("benign", "mutating", or "irreversible" for buy/pay/delete/send/sign-out/reset/erase). Never attempt irreversible actions unless the goal explicitly requires them.
-5. Call "done" only when the observed screen visibly satisfies the goal; call "blocked" if a permission, CAPTCHA, error, or missing credential prevents progress.`
+const flowSystemPrompt = `Operate a real iPhone via "iphone".
+1. Batch 1..8 confident ordered steps: current "@eN" refs or dynamic "label" for sheet/alert controls opened by an earlier step.
+2. Use "fill" for multi-field forms (atomic on-device, optional "submit"); "value_name" for caller values or secret; never invent credentials.
+3. Use 0..1000 (x,y) only with no ref/label (icons, canvases, images); zoom small/crowded targets first with "zoom" [x1,y1,x2,y2], then coords are 0..1000 in the crop.
+4. Set "effect" on every step: "benign", "mutating", "irreversible" (buy/pay/delete/send/sign-out/reset/erase); never irreversible unless required by the goal.
+5. "done" only when the screen visibly meets the goal; "blocked" on permission, CAPTCHA, error, or missing credential.`
+
+const iphoneToolDescription = "Execute 1..8 iPhone UI actions."
 
 func iphoneToolSchema() map[string]any {
 	return map[string]any{
@@ -939,7 +946,11 @@ func runFlowAgent(prov flowProvider, o doOpts, drv flowDriver, httpClient *http.
 
 		userMsg := buildUserMessage(prov.Kind, prompt.String(), roundShot)
 		msgs = append(msgs, userMsg)
-		msgs = compactMessagesForCache(msgs, 8, 2)
+		keepPairs := flowCompactKeep
+		if activeZoom != nil {
+			keepPairs = flowCompactKeepZoom
+		}
+		msgs = compactMessagesForCache(msgs, flowCompactHighWater, keepPairs)
 
 		curEffort := baseEffort
 		if escalateNext && curEffort != "none" {
@@ -1496,7 +1507,7 @@ func callFlowLLM(ctx context.Context, client *http.Client, prov flowProvider, ms
 			}},
 			"tools": []map[string]any{{
 				"name":          "iphone",
-				"description":   "Execute 1..8 iPhone UI actions on the current screen.",
+				"description":   iphoneToolDescription,
 				"input_schema":  iphoneToolSchema(),
 				"cache_control": map[string]any{"type": "ephemeral"},
 			}},
@@ -1519,7 +1530,7 @@ func callFlowLLM(ctx context.Context, client *http.Client, prov flowProvider, ms
 			"type": "function",
 			"function": map[string]any{
 				"name":        "iphone",
-				"description": "Execute 1..8 iPhone UI actions on the current screen.",
+				"description": iphoneToolDescription,
 				"parameters":  iphoneToolSchema(),
 			},
 		}},
@@ -1564,11 +1575,84 @@ func (d *livePhoneDriver) activeApp() (string, string) {
 	return "iPhone", ""
 }
 
+// flowTypeRank orders interactive control types by specificity so co-located
+// duplicates (e.g. iOS Cell + Button for one row) keep the more specific one.
+func flowTypeRank(t string) int {
+	switch t {
+	case "Switch":
+		return 6
+	case "TextField", "SecureTextField", "SearchField", "TextView":
+		return 5
+	case "Button":
+		return 4
+	case "Link", "Tab", "MenuItem", "SegmentedControl":
+		return 3
+	case "Cell", "Icon":
+		return 2
+	default:
+		return 1
+	}
+}
+
+func flowItemsCoLocated(a, b flowItem) bool {
+	if a.El == nil || b.El == nil {
+		return false
+	}
+	ra, rb := a.El.Rect, b.El.Rect
+	if ra.Width <= 0 || ra.Height <= 0 || rb.Width <= 0 || rb.Height <= 0 {
+		return false
+	}
+	ax, ay := center(a.El)
+	bx, by := center(b.El)
+	dx, dy := ax-bx, ay-by
+	if dx*dx+dy*dy <= 16*16 {
+		return true
+	}
+	ix1, iy1 := max(ra.X, rb.X), max(ra.Y, rb.Y)
+	ix2, iy2 := min(ra.X+ra.Width, rb.X+rb.Width), min(ra.Y+ra.Height, rb.Y+rb.Height)
+	if ix2 <= ix1 || iy2 <= iy1 {
+		return false
+	}
+	inter := (ix2 - ix1) * (iy2 - iy1)
+	minArea := min(ra.Width*ra.Height, rb.Width*rb.Height)
+	return inter*100 >= minArea*60
+}
+
+// dedupeFlowItems collapses co-located controls sharing the same normalized
+// label (iOS emits both Cell and Button for a row), keeping the more specific
+// interactive type and the original reading order of surviving items.
+func dedupeFlowItems(items []flowItem) []flowItem {
+	out := make([]flowItem, 0, len(items))
+	byLabel := make(map[string][]int, len(items))
+	for _, it := range items {
+		lbl := strings.ToLower(strings.TrimSpace(it.Label))
+		dupIdx := -1
+		if lbl != "" {
+			for _, idx := range byLabel[lbl] {
+				if flowItemsCoLocated(out[idx], it) {
+					dupIdx = idx
+					break
+				}
+			}
+		}
+		if dupIdx < 0 {
+			idx := len(out)
+			out = append(out, it)
+			if lbl != "" {
+				byLabel[lbl] = append(byLabel[lbl], idx)
+			}
+			continue
+		}
+		if flowTypeRank(it.Type) > flowTypeRank(out[dupIdx].Type) {
+			out[dupIdx] = it
+		}
+	}
+	return out
+}
+
 func (d *livePhoneDriver) buildObs(els []types.ScreenElement, text, mode, appName string) flowObs {
 	items, ctx := table(els, d.h)
 	out := make([]flowItem, 0, len(items))
-	byRef := make(map[string]flowItem, len(items))
-	var sigParts []string
 	for _, it := range items {
 		ref := it.el.Ref
 		if ref == "" {
@@ -1588,8 +1672,13 @@ func (d *livePhoneDriver) buildObs(els []types.ScreenElement, text, mode, appNam
 			fi.Value = v
 		}
 		out = append(out, fi)
-		byRef[ref] = fi
-		sigParts = append(sigParts, ref+":"+fi.Type+":"+fi.Label+":"+fi.State+":"+fi.Value)
+	}
+	out = dedupeFlowItems(out)
+	byRef := make(map[string]flowItem, len(out))
+	sigParts := make([]string, 0, len(out))
+	for _, fi := range out {
+		byRef[fi.Ref] = fi
+		sigParts = append(sigParts, fi.Ref+":"+fi.Type+":"+fi.Label+":"+fi.State+":"+fi.Value)
 	}
 	return flowObs{
 		Items:   out,
