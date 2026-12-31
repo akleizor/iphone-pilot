@@ -885,3 +885,297 @@ func idsOf(msgs []map[string]any) []int {
 	}
 	return out
 }
+
+func expectTestDriver(observations []flowObs) *fakeFlowDriver {
+	return &fakeFlowDriver{observations: observations}
+}
+
+func expectFirstObs() flowObs {
+	return flowObs{
+		App: "MyApp", Mode: "tree", Sig: "s1", Text: "Before",
+		Items: []flowItem{{Ref: "@e1", Type: "Button", Label: "Continue"}},
+		ByRef: map[string]flowItem{"@e1": {Ref: "@e1", Type: "Button", Label: "Continue"}},
+	}
+}
+
+func TestRunFlowAgentExpectSkipsNextRound(t *testing.T) {
+	var calls atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls.Add(1)
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"choices":[{"message":{"tool_calls":[{"id":"c1","function":{"name":"iphone","arguments":"{\"steps\":[{\"action\":\"tap\",\"ref\":\"@e1\"}],\"expect\":\"All Done\"}"}}]}}]}`))
+	}))
+	defer srv.Close()
+
+	drv := expectTestDriver([]flowObs{
+		expectFirstObs(),
+		{App: "MyApp", Mode: "tree", Sig: "s2", Text: "Welcome\nAll Done\n"},
+	})
+	res, err := runFlowAgent(
+		flowProvider{Name: "openai", Kind: "openai", URL: srv.URL, Model: "m", APIKey: "k"},
+		doOpts{goal: "finish", steps: 4, noStream: true, noWatch: true},
+		drv, srv.Client(),
+	)
+	if err != nil {
+		t.Fatalf("runFlowAgent err: %v", err)
+	}
+	if calls.Load() != 1 || res.Actions != 1 || res.Rounds != 2 || len(drv.acts) != 1 {
+		t.Fatalf("expect did not skip round 2: calls=%d actions=%d rounds=%d acts=%v", calls.Load(), res.Actions, res.Rounds, drv.acts)
+	}
+}
+
+func TestRunFlowAgentExpectNotFiredWhenUnmatchedOrUnchanged(t *testing.T) {
+	cases := []struct {
+		name   string
+		second flowObs
+	}{
+		{
+			name:   "screen does not match expect",
+			second: flowObs{App: "MyApp", Mode: "tree", Sig: "s2", Text: "Something else"},
+		},
+		{
+			name:   "screen sig did not change",
+			second: flowObs{App: "MyApp", Mode: "tree", Sig: "s1", Text: "Welcome\nAll Done\n"},
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var calls atomic.Int32
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Type", "application/json")
+				if calls.Add(1) == 1 {
+					_, _ = w.Write([]byte(`{"choices":[{"message":{"tool_calls":[{"id":"c1","function":{"name":"iphone","arguments":"{\"steps\":[{\"action\":\"tap\",\"ref\":\"@e1\"}],\"expect\":\"All Done\"}"}}]}}]}`))
+					return
+				}
+				_, _ = w.Write([]byte(`{"choices":[{"message":{"tool_calls":[{"id":"c2","function":{"name":"iphone","arguments":"{\"steps\":[{\"action\":\"done\"}]}"}}]}}]}`))
+			}))
+			defer srv.Close()
+
+			drv := expectTestDriver([]flowObs{expectFirstObs(), tc.second})
+			res, err := runFlowAgent(
+				flowProvider{Name: "openai", Kind: "openai", URL: srv.URL, Model: "m", APIKey: "k"},
+				doOpts{goal: "finish", steps: 4, noStream: true, noWatch: true},
+				drv, srv.Client(),
+			)
+			if err != nil {
+				t.Fatalf("runFlowAgent err: %v", err)
+			}
+			if calls.Load() != 2 || res.Actions != 1 {
+				t.Fatalf("expect fired wrongly: calls=%d actions=%d", calls.Load(), res.Actions)
+			}
+		})
+	}
+}
+
+func TestRunFlowAgentExpectAlreadyVisibleDoesNotFalseFire(t *testing.T) {
+	var calls atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		if calls.Add(1) == 1 {
+			_, _ = w.Write([]byte(`{"choices":[{"message":{"tool_calls":[{"id":"c1","function":{"name":"iphone","arguments":"{\"steps\":[{\"action\":\"tap\",\"ref\":\"@e1\"}],\"expect\":\"All Done\"}"}}]}}]}`))
+			return
+		}
+		_, _ = w.Write([]byte(`{"choices":[{"message":{"tool_calls":[{"id":"c2","function":{"name":"iphone","arguments":"{\"steps\":[{\"action\":\"done\"}]}"}}]}}]}`))
+	}))
+	defer srv.Close()
+
+	first := expectFirstObs()
+	first.Text = "Welcome\nAll Done\n" // expect text already on screen before the action
+	drv := expectTestDriver([]flowObs{
+		first,
+		{App: "MyApp", Mode: "tree", Sig: "s2", Text: "Welcome\nAll Done\n"}, // OCR jitter changes sig only
+	})
+	res, err := runFlowAgent(
+		flowProvider{Name: "openai", Kind: "openai", URL: srv.URL, Model: "m", APIKey: "k"},
+		doOpts{goal: "finish", steps: 4, noStream: true, noWatch: true},
+		drv, srv.Client(),
+	)
+	if err != nil {
+		t.Fatalf("runFlowAgent err: %v", err)
+	}
+	if calls.Load() != 2 || res.Actions != 1 {
+		t.Fatalf("expect false-fired on pre-existing text: calls=%d actions=%d", calls.Load(), res.Actions)
+	}
+}
+
+func TestRunFlowAgentExpectArmedOnFinalRoundSucceedsAfterLoop(t *testing.T) {
+	var calls atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls.Add(1)
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"choices":[{"message":{"tool_calls":[{"id":"c1","function":{"name":"iphone","arguments":"{\"steps\":[{\"action\":\"tap\",\"ref\":\"@e1\"}],\"expect\":\"All Done\"}"}}]}}]}`))
+	}))
+	defer srv.Close()
+
+	drv := expectTestDriver([]flowObs{
+		expectFirstObs(),
+		{App: "MyApp", Mode: "tree", Sig: "s2", Text: "Welcome\nAll Done\n"},
+	})
+	res, err := runFlowAgent(
+		flowProvider{Name: "openai", Kind: "openai", URL: srv.URL, Model: "m", APIKey: "k"},
+		doOpts{goal: "finish", steps: 1, noStream: true, noWatch: true},
+		drv, srv.Client(),
+	)
+	if err != nil {
+		t.Fatalf("runFlowAgent err: %v", err)
+	}
+	if calls.Load() != 1 || res.Actions != 1 || res.Rounds != 1 {
+		t.Fatalf("expect after loop: calls=%d actions=%d rounds=%d", calls.Load(), res.Actions, res.Rounds)
+	}
+}
+
+func TestAnthropicEagerInputStreamingAndFallback(t *testing.T) {
+	type seenReq struct {
+		eager  bool
+		effort bool
+	}
+	writeDoneSSE := func(w http.ResponseWriter) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		fmt.Fprintf(w, "data: %s\n\n", `{"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"t1","name":"iphone"}}`)
+		fmt.Fprintf(w, "data: %s\n\n", `{"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"{\"steps\":[{\"action\":\"done\"}]}"}}`)
+	}
+
+	t.Run("direct eager rejection falls back", func(t *testing.T) {
+		var mu sync.Mutex
+		var seen []seenReq
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			var body struct {
+				Tools []struct {
+					Eager *bool `json:"eager_input_streaming"`
+				} `json:"tools"`
+				OutputConfig *struct {
+					Effort string `json:"effort"`
+				} `json:"output_config"`
+			}
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			rec := seenReq{effort: body.OutputConfig != nil}
+			if len(body.Tools) > 0 && body.Tools[0].Eager != nil && *body.Tools[0].Eager {
+				rec.eager = true
+			}
+			mu.Lock()
+			seen = append(seen, rec)
+			n := len(seen)
+			mu.Unlock()
+			if n == 1 {
+				w.WriteHeader(400)
+				_, _ = w.Write([]byte(`{"error":"unknown field: eager_input_streaming"}`))
+				return
+			}
+			writeDoneSSE(w)
+		}))
+		defer srv.Close()
+
+		drv := expectTestDriver([]flowObs{{App: "MyApp", Mode: "tree", Sig: "s1", Text: "Home"}})
+		_, err := runFlowAgent(
+			flowProvider{Name: "anthropic", Kind: "anthropic", URL: srv.URL, Model: "m", APIKey: "k"},
+			doOpts{goal: "finish", steps: 2, noWatch: true},
+			drv, srv.Client(),
+		)
+		if err != nil {
+			t.Fatalf("runFlowAgent err: %v", err)
+		}
+		mu.Lock()
+		defer mu.Unlock()
+		if len(seen) != 2 || !seen[0].eager || seen[1].eager {
+			t.Fatalf("eager sequence = %+v, want [{true} {false}]", seen)
+		}
+	})
+
+	t.Run("generic 400 after effort fallback disables eager", func(t *testing.T) {
+		var mu sync.Mutex
+		var seen []seenReq
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			var body struct {
+				Tools []struct {
+					Eager *bool `json:"eager_input_streaming"`
+				} `json:"tools"`
+				OutputConfig *struct {
+					Effort string `json:"effort"`
+				} `json:"output_config"`
+			}
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			rec := seenReq{effort: body.OutputConfig != nil}
+			if len(body.Tools) > 0 && body.Tools[0].Eager != nil && *body.Tools[0].Eager {
+				rec.eager = true
+			}
+			mu.Lock()
+			seen = append(seen, rec)
+			n := len(seen)
+			mu.Unlock()
+			if n < 3 {
+				w.WriteHeader(400)
+				_, _ = w.Write([]byte(`{"error":"extra_forbidden"}`))
+				return
+			}
+			writeDoneSSE(w)
+		}))
+		defer srv.Close()
+
+		drv := expectTestDriver([]flowObs{{App: "MyApp", Mode: "tree", Sig: "s1", Text: "Home"}})
+		_, err := runFlowAgent(
+			flowProvider{Name: "anthropic", Kind: "anthropic", URL: srv.URL, Model: "m", APIKey: "k"},
+			doOpts{goal: "finish", steps: 2, effort: "low", noWatch: true},
+			drv, srv.Client(),
+		)
+		if err != nil {
+			t.Fatalf("runFlowAgent err: %v", err)
+		}
+		mu.Lock()
+		defer mu.Unlock()
+		if len(seen) != 3 {
+			t.Fatalf("request count = %d, want 3", len(seen))
+		}
+		want := []seenReq{{eager: true, effort: true}, {eager: true, effort: false}, {eager: false, effort: false}}
+		for i := range want {
+			if seen[i] != want[i] {
+				t.Fatalf("request %d = %+v, want %+v (all=%+v)", i, seen[i], want[i], seen)
+			}
+		}
+	})
+
+	t.Run("effort none falls back on generic eager rejection", func(t *testing.T) {
+		var mu sync.Mutex
+		var seen []seenReq
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			var body struct {
+				Tools []struct {
+					Eager *bool `json:"eager_input_streaming"`
+				} `json:"tools"`
+				OutputConfig *struct {
+					Effort string `json:"effort"`
+				} `json:"output_config"`
+			}
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			rec := seenReq{effort: body.OutputConfig != nil}
+			if len(body.Tools) > 0 && body.Tools[0].Eager != nil && *body.Tools[0].Eager {
+				rec.eager = true
+			}
+			mu.Lock()
+			seen = append(seen, rec)
+			n := len(seen)
+			mu.Unlock()
+			if n == 1 {
+				w.WriteHeader(400)
+				_, _ = w.Write([]byte(`{"error":"extra_forbidden"}`))
+				return
+			}
+			writeDoneSSE(w)
+		}))
+		defer srv.Close()
+
+		drv := expectTestDriver([]flowObs{{App: "MyApp", Mode: "tree", Sig: "s1", Text: "Home"}})
+		_, err := runFlowAgent(
+			flowProvider{Name: "anthropic", Kind: "anthropic", URL: srv.URL, Model: "m", APIKey: "k"},
+			doOpts{goal: "finish", steps: 2, effort: "none", noWatch: true},
+			drv, srv.Client(),
+		)
+		if err != nil {
+			t.Fatalf("runFlowAgent err: %v", err)
+		}
+		mu.Lock()
+		defer mu.Unlock()
+		if len(seen) != 2 || seen[0] != (seenReq{eager: true, effort: false}) || seen[1] != (seenReq{eager: false, effort: false}) {
+			t.Fatalf("request sequence = %+v, want [{eager:true effort:false} {eager:false effort:false}]", seen)
+		}
+	})
+}
