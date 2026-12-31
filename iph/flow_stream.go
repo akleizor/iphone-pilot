@@ -276,6 +276,8 @@ func streamAnthropic(ctx context.Context, client *http.Client, prov flowProvider
 					if onStep != nil && res.ToolName == "iphone" {
 						for _, st := range parser.feed(d.PartialJSON) {
 							if err := onStep(st); err != nil {
+								res.ToolArgs = toolArgs.String()
+								res.Text = textBuf.String()
 								return res, err
 							}
 						}
@@ -435,13 +437,15 @@ func streamOpenAI(ctx context.Context, client *http.Client, prov flowProvider, b
 			}
 			if tc.Function.Arguments != "" {
 				toolArgs.WriteString(tc.Function.Arguments)
-				if onStep != nil && (res.ToolName == "" || res.ToolName == "iphone") {
-					for _, st := range parser.feed(tc.Function.Arguments) {
-						if err := onStep(st); err != nil {
-							return res, err
+					if onStep != nil && (res.ToolName == "" || res.ToolName == "iphone") {
+						for _, st := range parser.feed(tc.Function.Arguments) {
+							if err := onStep(st); err != nil {
+								res.ToolArgs = toolArgs.String()
+								res.Text = textBuf.String()
+								return res, err
+							}
 						}
 					}
-				}
 			}
 		}
 	}

@@ -201,6 +201,21 @@ func TestStreamAnthropicAndOpenAISSEAndRetry(t *testing.T) {
 	if streamed != 2 || res.CacheReadTokens != 320 || res.ToolID != "tu_1" {
 		t.Fatalf("streamAnthropic = streamed=%d cache=%d id=%q", streamed, res.CacheReadTokens, res.ToolID)
 	}
+	// Partial onStep error must preserve accumulated ToolArgs instead of returning empty string
+	var seen int
+	pres, perr := streamAnthropic(context.Background(), anthSrv.Client(),
+		flowProvider{Name: "anthropic", Kind: "anthropic", URL: anthSrv.URL, Model: "test-model", APIKey: "k"},
+		map[string]any{"model": "test-model"}, true,
+		func(raw json.RawMessage) error {
+			seen++
+			if seen == 2 {
+				return fmt.Errorf("step 2 failed")
+			}
+			return nil
+		})
+	if perr == nil || !strings.Contains(pres.ToolArgs, `"@e2"`) {
+		t.Fatalf("partial stream error lost ToolArgs: err=%v args=%q", perr, pres.ToolArgs)
+	}
 
 	// OpenAI server: first call 429, second call non-streaming JSON fallback
 	var calls atomic.Int32

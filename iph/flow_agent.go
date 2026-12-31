@@ -1151,6 +1151,14 @@ func runFlowAgent(prov flowProvider, o doOpts, drv flowDriver, httpClient *http.
 				escalateNext = true
 				continue
 			}
+			if pipeExecuted > 0 {
+				notes := append(append([]string(nil), pipeNotes...), "error: "+pipeErr.Error())
+				fmt.Printf("%2d %-9s %4dms  %s (streamed)%s\n", round, prov.Name, llmMs, strings.Join(notes, "; "), cacheTag(sr))
+				lastText = obs.Text
+				roundNotes = append(roundNotes, notes...)
+				escalateNext = true
+				continue
+			}
 		}
 		if callErr != nil && pipeExecuted == 0 {
 			return res, fmt.Errorf("LLM request failed: %w", callErr)
@@ -1166,6 +1174,8 @@ func runFlowAgent(prov flowProvider, o doOpts, drv flowDriver, httpClient *http.
 		}
 		if err := json.Unmarshal([]byte(argsJSON), &batch); err != nil {
 			if pipeExecuted > 0 {
+				fmt.Printf("%2d %-9s %4dms  %s (streamed)%s\n", round, prov.Name, llmMs, strings.Join(pipeNotes, "; "), cacheTag(sr))
+				lastText = obs.Text
 				roundNotes = append(roundNotes, pipeNotes...)
 				continue
 			}
@@ -1177,6 +1187,8 @@ func runFlowAgent(prov flowProvider, o doOpts, drv flowDriver, httpClient *http.
 		validSteps, valErr := validateFlowBatch(batch.Steps, obs, checkState)
 		if valErr != nil {
 			if pipeExecuted > 0 {
+				fmt.Printf("%2d %-9s %4dms  %s (streamed)%s\n", round, prov.Name, llmMs, strings.Join(pipeNotes, "; "), cacheTag(sr))
+				lastText = obs.Text
 				roundNotes = append(roundNotes, pipeNotes...)
 				continue
 			}
@@ -1523,6 +1535,15 @@ type livePhoneDriver struct {
 	ocr        *ocrProc
 	fr         *frames
 	forceTree  bool
+
+	mu         sync.Mutex
+	lastBundle string
+}
+
+func (d *livePhoneDriver) cachedBundle() string {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	return d.lastBundle
 }
 
 func (d *livePhoneDriver) ScreenSize() (int, int) {
@@ -1541,6 +1562,9 @@ func (d *livePhoneDriver) activeApp() (string, string) {
 		if name == "" {
 			name = "iPhone"
 		}
+		d.mu.Lock()
+		d.lastBundle = info.BundleID
+		d.mu.Unlock()
 		return name, info.BundleID
 	}
 	return "iPhone", ""
@@ -1634,20 +1658,37 @@ func (d *livePhoneDriver) Thumb() (flowImage, error) {
 	return decodeFlowThumb(raw, 240)
 }
 
-func (d *livePhoneDriver) resolveLabelPoll(label string) ([]types.ScreenElement, *types.ScreenElement, error) {
+func (d *livePhoneDriver) resolveLabelPoll(label string, needTree bool) ([]types.ScreenElement, *types.ScreenElement, error) {
 	var (
 		els     []types.ScreenElement
 		el      *types.ScreenElement
 		lastErr error
 	)
-	until(800*time.Millisecond, 100*time.Millisecond, func() bool {
-		els, lastErr = dump(d.c)
+	useOCR := !needTree && !d.forceTree && d.ocr != nil && d.fr != nil
+	interval := 100 * time.Millisecond
+	if useOCR {
+		interval = 60 * time.Millisecond
+	}
+	until(2500*time.Millisecond, interval, func() bool {
+		if useOCR {
+			els, _, lastErr = readScreen(d.c, d.ocr, d.fr, d.pxPerPoint, false)
+		} else {
+			els, lastErr = dump(d.c)
+		}
 		if lastErr != nil {
 			return true
 		}
 		el, lastErr = resolveLabel(els, label)
 		return lastErr == nil
 	})
+	if lastErr != nil && useOCR {
+		// One AX-tree fallback for icons or accessibility-only labels invisible to OCR.
+		if treeEls, err := dump(d.c); err == nil {
+			if found, err := resolveLabel(treeEls, label); err == nil {
+				return treeEls, found, nil
+			}
+		}
+	}
 	return els, el, lastErr
 }
 
@@ -1660,7 +1701,7 @@ func (d *livePhoneDriver) Act(st flowStep, res flowResolved) (string, error) {
 			x, y = center(res.Target.El)
 			desc = fmt.Sprintf("%s %q", res.Target.Type, res.Target.Label)
 		} else if st.Label != "" {
-			_, el, err := d.resolveLabelPoll(st.Label)
+			_, el, err := d.resolveLabelPoll(st.Label, false)
 			if err != nil {
 				return "", err
 			}
@@ -1702,7 +1743,7 @@ func (d *livePhoneDriver) Act(st flowStep, res flowResolved) (string, error) {
 			el = res.Target.El
 		} else if st.Label != "" {
 			var err error
-			_, el, err = d.resolveLabelPoll(st.Label)
+			_, el, err = d.resolveLabelPoll(st.Label, false)
 			if err != nil {
 				return "", err
 			}
@@ -1727,7 +1768,7 @@ func (d *livePhoneDriver) Act(st flowStep, res flowResolved) (string, error) {
 			return fmt.Sprintf("typed %s into %q", display, res.Target.Label), nil
 		}
 		if st.Label != "" {
-			els, el, err := d.resolveLabelPoll(st.Label)
+			els, el, err := d.resolveLabelPoll(st.Label, true)
 			if err != nil {
 				return "", err
 			}
@@ -1857,8 +1898,11 @@ func (d *livePhoneDriver) Watch(ctx context.Context, onChange func(flowWatchEven
 		return func() {}
 	}
 	wCtx, cancel := context.WithCancel(ctx)
-	_, startBundle := d.activeApp()
+	startBundle := d.cachedBundle()
 	go func() {
+		if startBundle == "" {
+			_, startBundle = d.activeApp()
+		}
 		raw0, err := d.fr.next()
 		if err != nil {
 			return
