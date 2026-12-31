@@ -211,7 +211,7 @@ type anthropicSSEEvent struct {
 	} `json:"delta"`
 }
 
-func streamAnthropic(ctx context.Context, client *http.Client, prov flowProvider, body map[string]any, stream bool, onStep func(json.RawMessage) error) (streamResult, error) {
+func streamAnthropic(ctx context.Context, client *http.Client, prov flowProvider, body map[string]any, stream bool, onStep func(json.RawMessage) error) (res streamResult, err error) {
 	resp, err := postLLM(ctx, client, prov, body, stream)
 	if err != nil {
 		return streamResult{}, err
@@ -223,11 +223,14 @@ func streamAnthropic(ctx context.Context, client *http.Client, prov flowProvider
 		return parseAnthropicJSON(resp.Body, onStep)
 	}
 
-	var res streamResult
 	res.Streamed = true
 	var parser stepStreamParser
 	var toolArgs strings.Builder
 	var textBuf strings.Builder
+	defer func() {
+		res.ToolArgs = toolArgs.String()
+		res.Text = textBuf.String()
+	}()
 	var curType string
 	var curThinking strings.Builder
 	var curSig strings.Builder
@@ -276,8 +279,6 @@ func streamAnthropic(ctx context.Context, client *http.Client, prov flowProvider
 					if onStep != nil && res.ToolName == "iphone" {
 						for _, st := range parser.feed(d.PartialJSON) {
 							if err := onStep(st); err != nil {
-								res.ToolArgs = toolArgs.String()
-								res.Text = textBuf.String()
 								return res, err
 							}
 						}
@@ -383,7 +384,7 @@ type openAIMsg struct {
 	ToolCalls []openAIToolCall `json:"tool_calls"`
 }
 
-func streamOpenAI(ctx context.Context, client *http.Client, prov flowProvider, body map[string]any, stream bool, onStep func(json.RawMessage) error) (streamResult, error) {
+func streamOpenAI(ctx context.Context, client *http.Client, prov flowProvider, body map[string]any, stream bool, onStep func(json.RawMessage) error) (res streamResult, err error) {
 	resp, err := postLLM(ctx, client, prov, body, stream)
 	if err != nil {
 		return streamResult{}, err
@@ -395,11 +396,14 @@ func streamOpenAI(ctx context.Context, client *http.Client, prov flowProvider, b
 		return parseOpenAIJSON(resp.Body, onStep)
 	}
 
-	var res streamResult
 	res.Streamed = true
 	var parser stepStreamParser
 	var toolArgs strings.Builder
 	var textBuf strings.Builder
+	defer func() {
+		res.ToolArgs = toolArgs.String()
+		res.Text = textBuf.String()
+	}()
 
 	sc := bufio.NewScanner(resp.Body)
 	sc.Buffer(make([]byte, 1<<16), 4<<20)
@@ -437,23 +441,19 @@ func streamOpenAI(ctx context.Context, client *http.Client, prov flowProvider, b
 			}
 			if tc.Function.Arguments != "" {
 				toolArgs.WriteString(tc.Function.Arguments)
-					if onStep != nil && (res.ToolName == "" || res.ToolName == "iphone") {
-						for _, st := range parser.feed(tc.Function.Arguments) {
-							if err := onStep(st); err != nil {
-								res.ToolArgs = toolArgs.String()
-								res.Text = textBuf.String()
-								return res, err
-							}
+				if onStep != nil && (res.ToolName == "" || res.ToolName == "iphone") {
+					for _, st := range parser.feed(tc.Function.Arguments) {
+						if err := onStep(st); err != nil {
+							return res, err
 						}
 					}
+				}
 			}
 		}
 	}
 	if err := sc.Err(); err != nil && !errors.Is(err, context.Canceled) {
 		return res, err
 	}
-	res.ToolArgs = toolArgs.String()
-	res.Text = textBuf.String()
 	return res, nil
 }
 

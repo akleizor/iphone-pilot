@@ -1142,6 +1142,24 @@ func runFlowAgent(prov flowProvider, o doOpts, drv flowDriver, httpClient *http.
 			round--
 			continue
 		}
+		printRound := func(notes []string, streamed bool) {
+			streamTag := ""
+			if streamed {
+				streamTag = " (streamed)"
+			}
+			fmt.Printf("%2d %-9s %4dms  %s%s%s\n", round, prov.Name, llmMs, strings.Join(notes, "; "), streamTag, cacheTag(sr))
+		}
+		finishPartialStream := func(extraErr error) {
+			notes := append([]string(nil), pipeNotes...)
+			if extraErr != nil {
+				notes = append(notes, "error: "+extraErr.Error())
+			}
+			printRound(notes, sr.Streamed)
+			lastText = obs.Text
+			roundNotes = append(roundNotes, notes...)
+			escalateNext = true
+		}
+
 		if pipeErr != nil {
 			if errors.Is(pipeErr, errBlockedIrreversible) {
 				return res, pipeErr
@@ -1152,11 +1170,7 @@ func runFlowAgent(prov flowProvider, o doOpts, drv flowDriver, httpClient *http.
 				continue
 			}
 			if pipeExecuted > 0 {
-				notes := append(append([]string(nil), pipeNotes...), "error: "+pipeErr.Error())
-				fmt.Printf("%2d %-9s %4dms  %s (streamed)%s\n", round, prov.Name, llmMs, strings.Join(notes, "; "), cacheTag(sr))
-				lastText = obs.Text
-				roundNotes = append(roundNotes, notes...)
-				escalateNext = true
+				finishPartialStream(pipeErr)
 				continue
 			}
 		}
@@ -1174,9 +1188,7 @@ func runFlowAgent(prov flowProvider, o doOpts, drv flowDriver, httpClient *http.
 		}
 		if err := json.Unmarshal([]byte(argsJSON), &batch); err != nil {
 			if pipeExecuted > 0 {
-				fmt.Printf("%2d %-9s %4dms  %s (streamed)%s\n", round, prov.Name, llmMs, strings.Join(pipeNotes, "; "), cacheTag(sr))
-				lastText = obs.Text
-				roundNotes = append(roundNotes, pipeNotes...)
+				finishPartialStream(nil)
 				continue
 			}
 			roundNotes = append(roundNotes, "invalid tool JSON; call tool `iphone` with {\"steps\":[...]}")
@@ -1187,9 +1199,7 @@ func runFlowAgent(prov flowProvider, o doOpts, drv flowDriver, httpClient *http.
 		validSteps, valErr := validateFlowBatch(batch.Steps, obs, checkState)
 		if valErr != nil {
 			if pipeExecuted > 0 {
-				fmt.Printf("%2d %-9s %4dms  %s (streamed)%s\n", round, prov.Name, llmMs, strings.Join(pipeNotes, "; "), cacheTag(sr))
-				lastText = obs.Text
-				roundNotes = append(roundNotes, pipeNotes...)
+				finishPartialStream(nil)
 				continue
 			}
 			roundNotes = append(roundNotes, "invalid batch: "+valErr.Error())
@@ -1292,11 +1302,7 @@ func runFlowAgent(prov flowProvider, o doOpts, drv flowDriver, httpClient *http.
 		activeZoom = nil
 		zoomBaseThumb = nil
 		lastText = obs.Text
-		streamTag := ""
-		if sr.Streamed && pipeExecuted > 0 {
-			streamTag = " (streamed)"
-		}
-		fmt.Printf("%2d %-9s %4dms  %s%s%s\n", round, prov.Name, llmMs, strings.Join(notes, "; "), streamTag, cacheTag(sr))
+		printRound(notes, sr.Streamed && pipeExecuted > 0)
 		appendToolResult(prov.Kind, sr.ToolID, strings.Join(notes, "\n"), &msgs)
 		roundNotes = append(roundNotes, notes...)
 		if stepErr != nil {
@@ -1535,15 +1541,6 @@ type livePhoneDriver struct {
 	ocr        *ocrProc
 	fr         *frames
 	forceTree  bool
-
-	mu         sync.Mutex
-	lastBundle string
-}
-
-func (d *livePhoneDriver) cachedBundle() string {
-	d.mu.Lock()
-	defer d.mu.Unlock()
-	return d.lastBundle
 }
 
 func (d *livePhoneDriver) ScreenSize() (int, int) {
@@ -1562,9 +1559,6 @@ func (d *livePhoneDriver) activeApp() (string, string) {
 		if name == "" {
 			name = "iPhone"
 		}
-		d.mu.Lock()
-		d.lastBundle = info.BundleID
-		d.mu.Unlock()
 		return name, info.BundleID
 	}
 	return "iPhone", ""
@@ -1660,28 +1654,34 @@ func (d *livePhoneDriver) Thumb() (flowImage, error) {
 
 func (d *livePhoneDriver) resolveLabelPoll(label string, needTree bool) ([]types.ScreenElement, *types.ScreenElement, error) {
 	var (
-		els     []types.ScreenElement
-		el      *types.ScreenElement
-		lastErr error
+		els      []types.ScreenElement
+		el       *types.ScreenElement
+		readErr  error
+		lastErr  error
+		prevText string
 	)
-	useOCR := !needTree && !d.forceTree && d.ocr != nil && d.fr != nil
-	interval := 100 * time.Millisecond
-	if useOCR {
-		interval = 60 * time.Millisecond
-	}
-	until(2500*time.Millisecond, interval, func() bool {
-		if useOCR {
-			els, _, lastErr = readScreen(d.c, d.ocr, d.fr, d.pxPerPoint, false)
-		} else {
-			els, lastErr = dump(d.c)
-		}
-		if lastErr != nil {
+	tree := needTree || d.forceTree || d.ocr == nil || d.fr == nil
+	stableSince := time.Now()
+	until(2500*time.Millisecond, 100*time.Millisecond, func() bool {
+		var text string
+		els, text, readErr = readScreen(d.c, d.ocr, d.fr, d.pxPerPoint, tree)
+		if readErr != nil {
+			lastErr = readErr
 			return true
 		}
 		el, lastErr = resolveLabel(els, label)
-		return lastErr == nil
+		if lastErr == nil {
+			return true
+		}
+		if prevText == "" || similar(text, prevText) < 0.95 {
+			prevText = text
+			stableSince = time.Now()
+			return false
+		}
+		// Screen stopped changing and label still isn't present — stop polling early.
+		return time.Since(stableSince) >= 800*time.Millisecond
 	})
-	if lastErr != nil && useOCR {
+	if lastErr != nil && readErr == nil && !tree {
 		// One AX-tree fallback for icons or accessibility-only labels invisible to OCR.
 		if treeEls, err := dump(d.c); err == nil {
 			if found, err := resolveLabel(treeEls, label); err == nil {
@@ -1898,11 +1898,8 @@ func (d *livePhoneDriver) Watch(ctx context.Context, onChange func(flowWatchEven
 		return func() {}
 	}
 	wCtx, cancel := context.WithCancel(ctx)
-	startBundle := d.cachedBundle()
 	go func() {
-		if startBundle == "" {
-			_, startBundle = d.activeApp()
-		}
+		_, startBundle := d.activeApp()
 		raw0, err := d.fr.next()
 		if err != nil {
 			return

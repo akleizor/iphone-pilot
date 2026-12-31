@@ -131,7 +131,7 @@ func TestFlowImageCodecCropAndDiffs(t *testing.T) {
 
 	// scrollMoved directional verification
 	s0 := makeScrollableRGBA(120, 240, 0)
-	sUp := makeScrollableRGBA(120, 240, 18)   // finger swiped up -> content shifted up
+	sUp := makeScrollableRGBA(120, 240, 18)    // finger swiped up -> content shifted up
 	sDown := makeScrollableRGBA(120, 240, -18) // finger swiped down -> content shifted down
 	if !scrollMoved(s0, sUp, "up") {
 		t.Fatal("scrollMoved failed to detect swipe up")
@@ -388,13 +388,13 @@ func TestValidateFlowBatchAndDeltaAndCacheCompaction(t *testing.T) {
 }
 
 type fakeFlowDriver struct {
-	mu          sync.Mutex
+	mu           sync.Mutex
 	observations []flowObs
-	obsIdx      int
-	shots       []flowShot
-	shotIdx     int
-	acts        []string
-	onWatch     func(onChange func(flowWatchEvent))
+	obsIdx       int
+	shots        []flowShot
+	shotIdx      int
+	acts         []string
+	onWatch      func(onChange func(flowWatchEvent))
 }
 
 func (f *fakeFlowDriver) Observe(beforeSig string, useTree bool) (flowObs, error) {
