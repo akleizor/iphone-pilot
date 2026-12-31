@@ -131,7 +131,7 @@ func TestFlowImageCodecCropAndDiffs(t *testing.T) {
 
 	// scrollMoved directional verification
 	s0 := makeScrollableRGBA(120, 240, 0)
-	sUp := makeScrollableRGBA(120, 240, 18)   // finger swiped up -> content shifted up
+	sUp := makeScrollableRGBA(120, 240, 18)    // finger swiped up -> content shifted up
 	sDown := makeScrollableRGBA(120, 240, -18) // finger swiped down -> content shifted down
 	if !scrollMoved(s0, sUp, "up") {
 		t.Fatal("scrollMoved failed to detect swipe up")
@@ -200,6 +200,21 @@ func TestStreamAnthropicAndOpenAISSEAndRetry(t *testing.T) {
 	}
 	if streamed != 2 || res.CacheReadTokens != 320 || res.ToolID != "tu_1" {
 		t.Fatalf("streamAnthropic = streamed=%d cache=%d id=%q", streamed, res.CacheReadTokens, res.ToolID)
+	}
+	// Partial onStep error must preserve accumulated ToolArgs instead of returning empty string
+	var seen int
+	pres, perr := streamAnthropic(context.Background(), anthSrv.Client(),
+		flowProvider{Name: "anthropic", Kind: "anthropic", URL: anthSrv.URL, Model: "test-model", APIKey: "k"},
+		map[string]any{"model": "test-model"}, true,
+		func(raw json.RawMessage) error {
+			seen++
+			if seen == 2 {
+				return fmt.Errorf("step 2 failed")
+			}
+			return nil
+		})
+	if perr == nil || !strings.Contains(pres.ToolArgs, `"@e2"`) {
+		t.Fatalf("partial stream error lost ToolArgs: err=%v args=%q", perr, pres.ToolArgs)
 	}
 
 	// OpenAI server: first call 429, second call non-streaming JSON fallback
@@ -373,13 +388,13 @@ func TestValidateFlowBatchAndDeltaAndCacheCompaction(t *testing.T) {
 }
 
 type fakeFlowDriver struct {
-	mu          sync.Mutex
+	mu           sync.Mutex
 	observations []flowObs
-	obsIdx      int
-	shots       []flowShot
-	shotIdx     int
-	acts        []string
-	onWatch     func(onChange func(flowWatchEvent))
+	obsIdx       int
+	shots        []flowShot
+	shotIdx      int
+	acts         []string
+	onWatch      func(onChange func(flowWatchEvent))
 }
 
 func (f *fakeFlowDriver) Observe(beforeSig string, useTree bool) (flowObs, error) {
